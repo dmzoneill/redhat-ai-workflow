@@ -35,19 +35,19 @@ class TestModels:
             "project": "backend",
             "limit": 5,
         }
-        filter = SourceFilter.from_dict(data)
+        source_filter = SourceFilter.from_dict(data)
 
-        assert filter.name == "code"
-        assert filter.project == "backend"
-        assert filter.limit == 5
+        assert source_filter.name == "code"
+        assert source_filter.project == "backend"
+        assert source_filter.limit == 5
 
     def test_source_filter_from_string(self):
         """Test SourceFilter.from_string()."""
         from services.memory_abstraction.models import SourceFilter
 
-        filter = SourceFilter.from_string("slack")
-        assert filter.name == "slack"
-        assert filter.project is None
+        source_filter = SourceFilter.from_string("slack")
+        assert source_filter.name == "slack"
+        assert source_filter.project is None
 
     def test_memory_item_to_dict(self):
         """Test MemoryItem.to_dict()."""
@@ -135,7 +135,7 @@ class TestRegistry:
             priority=50,
         )
         class TestAdapter:
-            async def query(self, question, filter):
+            async def query(self, question, source_filter):
                 pass
 
         # Check registration

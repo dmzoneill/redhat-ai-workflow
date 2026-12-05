@@ -57,7 +57,7 @@ _ALLOWED_COMPUTE_MODULES = frozenset(
 )
 
 
-def _restricted_import(name, globals=None, locals=None, fromlist=(), level=0):
+def _restricted_import(name, globals_=None, locals=None, fromlist=(), level=0):
     """A restricted __import__ that only allows pre-approved modules.
 
     This is used in skill compute block exec() to prevent arbitrary code
@@ -74,7 +74,7 @@ def _restricted_import(name, globals=None, locals=None, fromlist=(), level=0):
             "Use the modules already provided in the execution context "
             "(re, os, json, yaml, datetime, Path, etc.) or use MCP tools."
         )
-    return __import__(name, globals, locals, fromlist, level)
+    return __import__(name, globals_, locals, fromlist, level)
 
 
 class SkillComputeEngine:
