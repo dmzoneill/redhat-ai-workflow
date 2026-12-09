@@ -1,15 +1,11 @@
 """Tests for tool_modules/aa_workflow/src/sprint_tools.py."""
 
-import sys
-from datetime import datetime
-from pathlib import Path
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-PROJECT_ROOT = Path(__file__).parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-
+from tests.url_assertions import assert_text_contains_url
 from tool_modules.aa_workflow.src.sprint_history import (
     CompletedSprint,
     SprintIssue,
@@ -40,32 +36,36 @@ MOD = "tool_modules.aa_workflow.src.sprint_tools"
 # ---------------------------------------------------------------------------
 
 
-def _issue(
-    key="AAP-1",
-    status="New",
-    approval="pending",
-    summary="Test issue summary here",
-    points=3,
-    reasoning=None,
-    timeline=None,
-):
+def make_issue(**fields):
+    """Build a sprint issue, filling any omitted field from the defaults."""
+    values = {
+        "key": "AAP-1",
+        "status": "New",
+        "approval": "pending",
+        "summary": "Test issue summary here",
+        "points": 3,
+        "reasoning": None,
+        "timeline": None,
+    }
+    values.update(fields)
     return SprintIssue(
-        key=key,
-        summary=summary,
-        story_points=points,
-        jira_status=status,
-        approval_status=approval,
-        priority_reasoning=reasoning or [],
-        timeline=timeline or [],
+        key=values["key"],
+        summary=values["summary"],
+        story_points=values["points"],
+        jira_status=values["status"],
+        approval_status=values["approval"],
+        priority_reasoning=values["reasoning"] or [],
+        timeline=values["timeline"] or [],
     )
 
 
-def _state(issues=None, bot_enabled=False, processing_issue=None, last_updated=""):
+def make_state(issues=None, bot_enabled=False, processing_issue=None, last_updated=""):
+    """Build a sprint state, timestamping it when no update time is given."""
     return SprintState(
         issues=issues or [],
         bot_enabled=bot_enabled,
         processing_issue=processing_issue,
-        last_updated=last_updated or datetime.now().isoformat(),
+        last_updated=last_updated or datetime.now(timezone.utc).isoformat(),
     )
 
 
@@ -75,7 +75,10 @@ def _state(issues=None, bot_enabled=False, processing_issue=None, last_updated="
 
 
 class TestActionableStatuses:
+    """Tests for actionable statuses."""
+
     def test_contains_expected(self):
+        """Test contains expected."""
         assert "new" in ACTIONABLE_STATUSES
         assert "refinement" in ACTIONABLE_STATUSES
         assert "to do" in ACTIONABLE_STATUSES
@@ -83,6 +86,7 @@ class TestActionableStatuses:
         assert "backlog" in ACTIONABLE_STATUSES
 
     def test_count(self):
+        """Test count."""
         assert len(ACTIONABLE_STATUSES) == 5
 
 
@@ -92,25 +96,27 @@ class TestActionableStatuses:
 
 
 class TestIsActionable:
-    @pytest.mark.parametrize(
-        "status", ["New", "Refinement", "To Do", "Open", "Backlog"]
-    )
-    def test_actionable(self, status):
-        assert is_actionable(_issue(status=status)) is True
+    """Tests for is actionable."""
 
-    @pytest.mark.parametrize(
-        "status", ["In Review", "Done", "Release Pending", "Closed"]
-    )
+    @pytest.mark.parametrize("status", ["New", "Refinement", "To Do", "Open", "Backlog"])
+    def test_actionable(self, status):
+        """Test actionable."""
+        assert is_actionable(make_issue(status=status)) is True
+
+    @pytest.mark.parametrize("status", ["In Review", "Done", "Release Pending", "Closed"])
     def test_not_actionable(self, status):
-        assert is_actionable(_issue(status=status)) is False
+        """Test not actionable."""
+        assert is_actionable(make_issue(status=status)) is False
 
     def test_none_status(self):
-        issue = _issue()
+        """Test none status."""
+        issue = make_issue()
         issue.jira_status = None
         assert is_actionable(issue) is False
 
     def test_empty_status(self):
-        assert is_actionable(_issue(status="")) is False
+        """Test empty status."""
+        assert is_actionable(make_issue(status="")) is False
 
 
 # ---------------------------------------------------------------------------
@@ -119,11 +125,14 @@ class TestIsActionable:
 
 
 class TestSprintLoad:
+    """Tests for sprint load."""
+
     def test_load_with_refresh(self):
-        state = _state(
+        """Test load with refresh."""
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New", approval="pending", points=5),
-                _issue(key="AAP-2", status="Done", approval="completed", points=3),
+                make_issue(key="AAP-1", status="New", approval="pending", points=5),
+                make_issue(key="AAP-2", status="Done", approval="completed", points=3),
             ]
         )
 
@@ -137,20 +146,23 @@ class TestSprintLoad:
         assert "Not Actionable" in result
 
     def test_load_without_refresh(self):
-        state = _state(issues=[_issue(key="AAP-1", status="New")])
+        """Test load without refresh."""
+        state = make_state(issues=[make_issue(key="AAP-1", status="New")])
         with patch(f"{MOD}.load_sprint_state", return_value=state):
             result = sprint_load(refresh=False)
         assert "AAP-1" in result
 
     def test_load_no_issues(self):
-        state = _state(issues=[])
+        """Test load no issues."""
+        state = make_state(issues=[])
         with patch(f"{MOD}.refresh_sprint_state", return_value=state):
             result = sprint_load()
         assert "No sprint issues found" in result
 
     def test_load_shows_processing_issue(self):
-        state = _state(
-            issues=[_issue(key="AAP-1", status="New")],
+        """Test load shows processing issue."""
+        state = make_state(
+            issues=[make_issue(key="AAP-1", status="New")],
             processing_issue="AAP-1",
         )
         with patch(f"{MOD}.refresh_sprint_state", return_value=state):
@@ -159,24 +171,27 @@ class TestSprintLoad:
         assert "AAP-1" in result
 
     def test_load_shows_story_points(self):
-        state = _state(issues=[_issue(key="AAP-1", status="New", points=8)])
+        """Test load shows story points."""
+        state = make_state(issues=[make_issue(key="AAP-1", status="New", points=8)])
         with patch(f"{MOD}.refresh_sprint_state", return_value=state):
             result = sprint_load()
         assert "[8pts]" in result
 
     def test_load_unknown_points(self):
-        state = _state(issues=[_issue(key="AAP-1", status="New", points=0)])
+        """Test load unknown points."""
+        state = make_state(issues=[make_issue(key="AAP-1", status="New", points=0)])
         with patch(f"{MOD}.refresh_sprint_state", return_value=state):
             result = sprint_load()
         assert "[?pts]" in result
 
     def test_load_approval_status_icons(self):
-        state = _state(
+        """Test load approval status icons."""
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New", approval="pending"),
-                _issue(key="AAP-2", status="New", approval="approved"),
-                _issue(key="AAP-3", status="New", approval="in_progress"),
-                _issue(key="AAP-4", status="New", approval="blocked"),
+                make_issue(key="AAP-1", status="New", approval="pending"),
+                make_issue(key="AAP-2", status="New", approval="approved"),
+                make_issue(key="AAP-3", status="New", approval="in_progress"),
+                make_issue(key="AAP-4", status="New", approval="blocked"),
             ]
         )
         with patch(f"{MOD}.refresh_sprint_state", return_value=state):
@@ -188,9 +203,10 @@ class TestSprintLoad:
         assert "AAP-4" in result
 
     def test_load_shows_priority_reasoning(self):
-        state = _state(
+        """Test load shows priority reasoning."""
+        state = make_state(
             issues=[
-                _issue(
+                make_issue(
                     key="AAP-1",
                     status="New",
                     reasoning=["High priority", "Old issue", "Extra"],
@@ -205,37 +221,40 @@ class TestSprintLoad:
         assert "Extra" not in result
 
     def test_load_bot_enabled_shown(self):
-        state = _state(issues=[_issue(status="New")], bot_enabled=True)
+        """Test load bot enabled shown."""
+        state = make_state(issues=[make_issue(status="New")], bot_enabled=True)
         with patch(f"{MOD}.refresh_sprint_state", return_value=state):
             result = sprint_load()
         assert "Yes" in result
 
     def test_load_bot_disabled_shown(self):
-        state = _state(issues=[_issue(status="New")], bot_enabled=False)
+        """Test load bot disabled shown."""
+        state = make_state(issues=[make_issue(status="New")], bot_enabled=False)
         with patch(f"{MOD}.refresh_sprint_state", return_value=state):
             result = sprint_load()
         assert "No" in result
 
     def test_load_error_handling(self):
-        with patch(
-            f"{MOD}.refresh_sprint_state", side_effect=RuntimeError("Jira down")
-        ):
+        """Test load error handling."""
+        with patch(f"{MOD}.refresh_sprint_state", side_effect=RuntimeError("Jira down")):
             result = sprint_load()
         assert "Error" in result
         assert "Jira down" in result
 
     def test_load_summary_truncated(self):
+        """Test load summary truncated."""
         long_summary = "A" * 100
-        state = _state(issues=[_issue(key="AAP-1", status="New", summary=long_summary)])
+        state = make_state(issues=[make_issue(key="AAP-1", status="New", summary=long_summary)])
         with patch(f"{MOD}.refresh_sprint_state", return_value=state):
             result = sprint_load()
         # Summary truncated to 50 chars + "..."
         assert "A" * 50 + "..." in result
 
     def test_load_only_actionable(self):
-        state = _state(
+        """Test load only actionable."""
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New"),
+                make_issue(key="AAP-1", status="New"),
             ]
         )
         with patch(f"{MOD}.refresh_sprint_state", return_value=state):
@@ -244,9 +263,10 @@ class TestSprintLoad:
         assert "Not Actionable" not in result
 
     def test_load_only_not_actionable(self):
-        state = _state(
+        """Test load only not actionable."""
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="Done"),
+                make_issue(key="AAP-1", status="Done"),
             ]
         )
         with patch(f"{MOD}.refresh_sprint_state", return_value=state):
@@ -261,12 +281,16 @@ class TestSprintLoad:
 
 
 class TestSprintEnableDisable:
+    """Tests for sprint enable disable."""
+
     def test_enable_success(self):
+        """Test enable success."""
         with patch(f"{MOD}.enable_sprint_bot", return_value={"success": True}):
             result = sprint_enable()
         assert "enabled" in result.lower()
 
     def test_enable_failure(self):
+        """Test enable failure."""
         with patch(
             f"{MOD}.enable_sprint_bot",
             return_value={"success": False, "message": "Auth fail"},
@@ -275,16 +299,19 @@ class TestSprintEnableDisable:
         assert "Auth fail" in result
 
     def test_enable_failure_no_message(self):
+        """Test enable failure no message."""
         with patch(f"{MOD}.enable_sprint_bot", return_value={"success": False}):
             result = sprint_enable()
         assert "Unknown error" in result
 
     def test_disable_success(self):
+        """Test disable success."""
         with patch(f"{MOD}.disable_sprint_bot", return_value={"success": True}):
             result = sprint_disable()
         assert "disabled" in result.lower()
 
     def test_disable_failure(self):
+        """Test disable failure."""
         with patch(
             f"{MOD}.disable_sprint_bot",
             return_value={"success": False, "message": "Err"},
@@ -293,6 +320,7 @@ class TestSprintEnableDisable:
         assert "Err" in result
 
     def test_disable_failure_no_message(self):
+        """Test disable failure no message."""
         with patch(f"{MOD}.disable_sprint_bot", return_value={"success": False}):
             result = sprint_disable()
         assert "Unknown error" in result
@@ -304,25 +332,31 @@ class TestSprintEnableDisable:
 
 
 class TestSprintApprove:
+    """Tests for sprint approve."""
+
     def test_empty_key(self):
+        """Test empty key."""
         result = sprint_approve("")
         assert "Please provide" in result
 
     def test_issue_not_found(self):
-        state = _state(issues=[])
+        """Test issue not found."""
+        state = make_state(issues=[])
         with patch(f"{MOD}.load_sprint_state", return_value=state):
             result = sprint_approve("AAP-999")
         assert "not found" in result
 
     def test_not_actionable(self):
-        state = _state(issues=[_issue(key="AAP-1", status="Done")])
+        """Test not actionable."""
+        state = make_state(issues=[make_issue(key="AAP-1", status="Done")])
         with patch(f"{MOD}.load_sprint_state", return_value=state):
             result = sprint_approve("AAP-1")
         assert "not actionable" in result
         assert "Done" in result
 
     def test_approve_success(self):
-        state = _state(issues=[_issue(key="AAP-1", status="New")])
+        """Test approve success."""
+        state = make_state(issues=[make_issue(key="AAP-1", status="New")])
         with (
             patch(f"{MOD}.load_sprint_state", return_value=state),
             patch(f"{MOD}.approve_issue", return_value={"success": True}),
@@ -331,7 +365,8 @@ class TestSprintApprove:
         assert "approved" in result.lower()
 
     def test_approve_failure(self):
-        state = _state(issues=[_issue(key="AAP-1", status="New")])
+        """Test approve failure."""
+        state = make_state(issues=[make_issue(key="AAP-1", status="New")])
         with (
             patch(f"{MOD}.load_sprint_state", return_value=state),
             patch(
@@ -343,7 +378,8 @@ class TestSprintApprove:
         assert "Conflict" in result
 
     def test_approve_failure_no_message(self):
-        state = _state(issues=[_issue(key="AAP-1", status="New")])
+        """Test approve failure no message."""
+        state = make_state(issues=[make_issue(key="AAP-1", status="New")])
         with (
             patch(f"{MOD}.load_sprint_state", return_value=state),
             patch(f"{MOD}.approve_issue", return_value={"success": False}),
@@ -358,30 +394,35 @@ class TestSprintApprove:
 
 
 class TestSprintSkip:
+    """Tests for sprint skip."""
+
     def test_empty_key(self):
+        """Test empty key."""
         result = sprint_skip("")
         assert "Please provide" in result
 
     def test_skip_with_reason(self):
+        """Test skip with reason."""
         with patch(f"{MOD}.skip_issue", return_value={"success": True}):
             result = sprint_skip("AAP-1", reason="Blocked")
         assert "skipped" in result.lower()
         assert "Blocked" in result
 
     def test_skip_default_reason(self):
+        """Test skip default reason."""
         with patch(f"{MOD}.skip_issue", return_value={"success": True}) as mock_skip:
             result = sprint_skip("AAP-1")
         mock_skip.assert_called_once_with("AAP-1", "Manually skipped")
         assert "Manually skipped" in result
 
     def test_skip_failure(self):
-        with patch(
-            f"{MOD}.skip_issue", return_value={"success": False, "message": "Not found"}
-        ):
+        """Test skip failure."""
+        with patch(f"{MOD}.skip_issue", return_value={"success": False, "message": "Not found"}):
             result = sprint_skip("AAP-1")
         assert "Not found" in result
 
     def test_skip_failure_no_message(self):
+        """Test skip failure no message."""
         with patch(f"{MOD}.skip_issue", return_value={"success": False}):
             result = sprint_skip("AAP-1")
         assert "Failed to skip" in result
@@ -393,7 +434,10 @@ class TestSprintSkip:
 
 
 class TestSprintStatus:
+    """Tests for sprint status."""
+
     def test_basic_status(self):
+        """Test basic status."""
         status_data = {
             "bot_enabled": True,
             "processing_issue": "AAP-1",
@@ -406,11 +450,11 @@ class TestSprintStatus:
             },
             "last_updated": "2026-02-01T10:00:00",
         }
-        state = _state(
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New"),
-                _issue(key="AAP-2", status="New"),
-                _issue(key="AAP-3", status="Done"),
+                make_issue(key="AAP-1", status="New"),
+                make_issue(key="AAP-2", status="New"),
+                make_issue(key="AAP-3", status="Done"),
             ]
         )
 
@@ -429,6 +473,7 @@ class TestSprintStatus:
         assert "Approved" in result
 
     def test_status_outside_hours(self):
+        """Test status outside hours."""
         status_data = {
             "bot_enabled": False,
             "processing_issue": None,
@@ -436,7 +481,7 @@ class TestSprintStatus:
             "status_counts": {},
             "last_updated": "2026-02-01T10:00:00",
         }
-        state = _state(issues=[])
+        state = make_state(issues=[])
 
         with (
             patch(f"{MOD}.get_sprint_status", return_value=status_data),
@@ -449,6 +494,7 @@ class TestSprintStatus:
         assert "Outside hours" in result
 
     def test_status_no_processing_issue(self):
+        """Test status no processing issue."""
         status_data = {
             "bot_enabled": True,
             "processing_issue": None,
@@ -456,7 +502,7 @@ class TestSprintStatus:
             "status_counts": {"pending": 1},
             "last_updated": "2026-02-01",
         }
-        state = _state(issues=[_issue(status="New")])
+        state = make_state(issues=[make_issue(status="New")])
 
         with (
             patch(f"{MOD}.get_sprint_status", return_value=status_data),
@@ -468,6 +514,7 @@ class TestSprintStatus:
         assert "Currently Processing" not in result
 
     def test_status_actionable_counts(self):
+        """Test status actionable counts."""
         status_data = {
             "bot_enabled": True,
             "processing_issue": None,
@@ -475,11 +522,11 @@ class TestSprintStatus:
             "status_counts": {"pending": 3},
             "last_updated": "2026-02-01",
         }
-        state = _state(
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New"),
-                _issue(key="AAP-2", status="New"),
-                _issue(key="AAP-3", status="Done"),
+                make_issue(key="AAP-1", status="New"),
+                make_issue(key="AAP-2", status="New"),
+                make_issue(key="AAP-3", status="Done"),
             ]
         )
 
@@ -500,12 +547,16 @@ class TestSprintStatus:
 
 
 class TestSprintHistory:
+    """Tests for sprint history."""
+
     def test_no_history(self):
+        """Test no history."""
         with patch(f"{MOD}.load_sprint_history", return_value=[]):
             result = sprint_history()
         assert "No sprint history found" in result
 
     def test_with_history(self):
+        """Test with history."""
         sprints = [
             CompletedSprint(
                 id="1",
@@ -514,7 +565,7 @@ class TestSprintHistory:
                 end_date="2026-01-14T00:00:00",
                 total_points=20,
                 completed_points=15,
-                issues=[_issue()],
+                issues=[make_issue()],
             ),
             CompletedSprint(
                 id="2",
@@ -523,7 +574,7 @@ class TestSprintHistory:
                 end_date="2026-01-28T00:00:00",
                 total_points=25,
                 completed_points=25,
-                issues=[_issue(), _issue(key="AAP-2")],
+                issues=[make_issue(), make_issue(key="AAP-2")],
             ),
         ]
 
@@ -539,6 +590,7 @@ class TestSprintHistory:
         assert "100%" in result
 
     def test_history_respects_limit(self):
+        """Test history respects limit."""
         with patch(f"{MOD}.load_sprint_history") as mock_load:
             mock_load.return_value = []
             result = sprint_history(limit=3)
@@ -546,6 +598,7 @@ class TestSprintHistory:
         assert "No sprint history" in result
 
     def test_history_zero_total_points(self):
+        """Test history zero total points."""
         sprints = [
             CompletedSprint(
                 id="1",
@@ -569,20 +622,25 @@ class TestSprintHistory:
 
 
 class TestSprintTimeline:
+    """Tests for sprint timeline."""
+
     def test_issue_not_found(self):
-        state = _state(issues=[])
+        """Test issue not found."""
+        state = make_state(issues=[])
         with patch(f"{MOD}.load_sprint_state", return_value=state):
             result = sprint_timeline("AAP-999")
         assert "not found" in result
 
     def test_no_timeline(self):
-        state = _state(issues=[_issue(key="AAP-1")])
+        """Test no timeline."""
+        state = make_state(issues=[make_issue(key="AAP-1")])
         with patch(f"{MOD}.load_sprint_state", return_value=state):
             result = sprint_timeline("AAP-1")
         assert "Timeline: AAP-1" in result
         assert "No timeline events" in result
 
     def test_with_timeline_events(self):
+        """Test with timeline events."""
         events = [
             TimelineEvent(
                 timestamp="2026-02-01T10:30:00",
@@ -599,7 +657,7 @@ class TestSprintTimeline:
                 jira_link=None,
             ),
         ]
-        state = _state(issues=[_issue(key="AAP-1", timeline=events)])
+        state = make_state(issues=[make_issue(key="AAP-1", timeline=events)])
         with patch(f"{MOD}.load_sprint_state", return_value=state):
             result = sprint_timeline("AAP-1")
 
@@ -608,12 +666,13 @@ class TestSprintTimeline:
         assert "[approved]" in result
         assert "Issue approved" in result
         assert "chat-123" in result
-        assert "jira.example.com" in result
+        assert_text_contains_url(result, "https://jira.example.com/AAP-1")
         assert "[started]" in result
         assert "Work started" in result
 
     def test_timeline_shows_status(self):
-        state = _state(issues=[_issue(key="AAP-1", approval="in_progress")])
+        """Test timeline shows status."""
+        state = make_state(issues=[make_issue(key="AAP-1", approval="in_progress")])
         with patch(f"{MOD}.load_sprint_state", return_value=state):
             result = sprint_timeline("AAP-1")
         assert "in_progress" in result
@@ -625,10 +684,13 @@ class TestSprintTimeline:
 
 
 class TestSprintApproveAll:
+    """Tests for sprint approve all."""
+
     def test_no_pending(self):
-        state = _state(
+        """Test no pending."""
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New", approval="approved"),
+                make_issue(key="AAP-1", status="New", approval="approved"),
             ]
         )
         with patch(f"{MOD}.load_sprint_state", return_value=state):
@@ -636,10 +698,11 @@ class TestSprintApproveAll:
         assert "No pending issues" in result
 
     def test_approve_actionable(self):
-        state = _state(
+        """Test approve actionable."""
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New", approval="pending"),
-                _issue(key="AAP-2", status="New", approval="pending"),
+                make_issue(key="AAP-1", status="New", approval="pending"),
+                make_issue(key="AAP-2", status="New", approval="pending"),
             ]
         )
         with (
@@ -652,10 +715,11 @@ class TestSprintApproveAll:
         assert state.issues[1].approval_status == "approved"
 
     def test_skip_non_actionable(self):
-        state = _state(
+        """Test skip non actionable."""
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New", approval="pending"),
-                _issue(key="AAP-2", status="Done", approval="pending"),
+                make_issue(key="AAP-1", status="New", approval="pending"),
+                make_issue(key="AAP-2", status="Done", approval="pending"),
             ]
         )
         with (
@@ -669,9 +733,10 @@ class TestSprintApproveAll:
         assert state.issues[1].approval_status == "completed"
 
     def test_timeline_event_added(self):
-        state = _state(
+        """Test timeline event added."""
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New", approval="pending"),
+                make_issue(key="AAP-1", status="New", approval="pending"),
             ]
         )
         with (
@@ -684,9 +749,10 @@ class TestSprintApproveAll:
         assert "Bulk approved" in state.issues[0].timeline[0].description
 
     def test_state_saved(self):
-        state = _state(
+        """Test state saved."""
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New", approval="pending"),
+                make_issue(key="AAP-1", status="New", approval="pending"),
             ]
         )
         with (
@@ -698,9 +764,10 @@ class TestSprintApproveAll:
         assert "approved" in result.lower() or "Approved" in result
 
     def test_last_updated_set(self):
-        state = _state(
+        """Test last updated set."""
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New", approval="pending"),
+                make_issue(key="AAP-1", status="New", approval="pending"),
             ]
         )
         old_updated = state.last_updated
@@ -713,11 +780,11 @@ class TestSprintApproveAll:
 
     def test_mixed_statuses_ignored(self):
         """Only pending issues are touched."""
-        state = _state(
+        state = make_state(
             issues=[
-                _issue(key="AAP-1", status="New", approval="approved"),
-                _issue(key="AAP-2", status="New", approval="blocked"),
-                _issue(key="AAP-3", status="New", approval="in_progress"),
+                make_issue(key="AAP-1", status="New", approval="approved"),
+                make_issue(key="AAP-2", status="New", approval="blocked"),
+                make_issue(key="AAP-3", status="New", approval="in_progress"),
             ]
         )
         with patch(f"{MOD}.load_sprint_state", return_value=state):
@@ -731,7 +798,10 @@ class TestSprintApproveAll:
 
 
 class TestRegisterSprintTools:
+    """Tests for register sprint tools."""
+
     def test_registers_9_tools(self):
+        """Test registers 9 tools."""
         mock_mcp = MagicMock()
         # mcp.tool() returns a decorator
         mock_mcp.tool.return_value = lambda f: f
@@ -740,6 +810,7 @@ class TestRegisterSprintTools:
         assert mock_mcp.tool.call_count == 9
 
     def test_registers_correct_functions(self):
+        """Test registers correct functions."""
         mock_mcp = MagicMock()
         registered = []
         mock_mcp.tool.return_value = lambda f: registered.append(f.__name__) or f
