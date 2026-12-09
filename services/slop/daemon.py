@@ -31,6 +31,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from services.base.daemon import BaseDaemon
 from services.base.dbus import DaemonDBusBase
@@ -85,22 +86,24 @@ class SlopDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
     object_path = "/com/aiworkflow/BotSlop"
     interface_name = "com.aiworkflow.BotSlop"
 
-    def __init__(self, verbose: bool = False, enable_dbus: bool = False, **options):
+    def __init__(self, verbose: bool = False, enable_dbus: bool = False, *options: Any, **kw_options: Any):
         """
         Initialize the Slop Bot daemon.
 
         Args:
             verbose: Enable verbose logging
             enable_dbus: Enable D-Bus interface
-            **options: Keyword options (see SlopOptions): max_parallel (maximum concurrent
-                analysis loops), codebase_path (codebase to analyze), db_path (SQLite database)
-                and preferred_backend (preferred LLM backend)
+            *options: Further positional options, in the order max_parallel, codebase_path,
+                db_path, preferred_backend (the original signature order)
+            **kw_options: The same options by keyword (see SlopOptions): max_parallel (maximum
+                concurrent analysis loops), codebase_path (codebase to analyze), db_path (SQLite
+                database) and preferred_backend (preferred LLM backend)
         """
         BaseDaemon.__init__(self, verbose=verbose, enable_dbus=enable_dbus)
         DaemonDBusBase.__init__(self)
         SleepWakeAwareDaemon.__init__(self)
 
-        self._options = SlopOptions(**options)
+        self._options = SlopOptions(*options, **kw_options)
         self._options.codebase_path = self._options.codebase_path or str(Path.cwd())
 
         self._orchestrator: SlopOrchestrator | None = None

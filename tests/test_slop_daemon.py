@@ -55,6 +55,23 @@ def test_constructor_keeps_keyword_options():
         SlopDaemon(bogus=True)
 
 
+def test_constructor_accepts_the_original_positional_order():
+    """verbose, enable_dbus, max_parallel, codebase_path, db_path, preferred_backend still work positionally."""
+    d = SlopDaemon(True, False, 7, "/code", "/db", "gemini")
+    options = _private(d, "_options")
+    assert (options.max_parallel, options.codebase_path, options.db_path, options.preferred_backend) == (
+        7,
+        "/code",
+        "/db",
+        "gemini",
+    )
+    assert d.verbose is True
+    with pytest.raises(TypeError):
+        SlopDaemon(False, False, 3, "/code", "/db", "claude", "extra")
+    with pytest.raises(TypeError):
+        SlopDaemon(False, False, 3, max_parallel=4)
+
+
 async def test_stats_and_status_report_scan_progress(daemon):
     """Service stats and status expose the scan counters and the orchestrator state."""
     stats = await daemon.get_service_stats()
