@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Reusable Mixins for AI Workflow Daemons.
 
@@ -14,12 +13,40 @@ Usage:
 
 import asyncio
 import functools
+import importlib
 import logging
+import sqlite3
 import time
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Coroutine
+from types import ModuleType
+from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Failures a D-Bus handler, file watcher callback or state write can raise. They are logged and survived so
+# one failure doesn't stop the daemon; programming errors outside this set are not swallowed.
+MIXIN_ERRORS: tuple[type[Exception], ...] = (
+    ArithmeticError,
+    AttributeError,
+    ImportError,
+    LookupError,
+    OSError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+    asyncio.TimeoutError,
+    sqlite3.Error,
+)
+
+
+def _load_watchfiles() -> ModuleType | None:
+    """Return the optional ``watchfiles`` module, or None when it isn't installed."""
+    try:
+        return importlib.import_module("watchfiles")
+    except ImportError:
+        return None
 
 
 # =============================================================================
@@ -64,12 +91,11 @@ def dbus_handler(
                 result = await func(self, *args, **kwargs)
                 if result_key:
                     return {"success": True, result_key: result}
-                elif isinstance(result, dict):
+                if isinstance(result, dict):
                     return {"success": True, **result}
-                else:
-                    return {"success": True, "result": result}
-            except Exception as e:
-                logger.error(f"{error_message}: {e}")
+                return {"success": True, "result": result}
+            except MIXIN_ERRORS as e:
+                logger.error("%s: %s", error_message, e)
                 response: dict[str, Any] = {"success": False, "error": str(e)}
                 if result_key:
                     # Include empty default for the expected key
@@ -120,34 +146,171 @@ class _StrictPythonFilter:
     )
 
     def __init__(self):
-        try:
-            from watchfiles import DefaultFilter
+        watchfiles = _load_watchfiles()
+        self._inner = watchfiles.DefaultFilter() if watchfiles else None
 
-            self._inner = DefaultFilter()
-        except ImportError:
-            self._inner = None
+    def is_noise(self, path: str) -> bool:
+        """Return True for paths that are always excluded: noise directories, temp/editor files."""
+        p = Path(path)
+        return bool(
+            # any path component is a known noise directory
+            self._EXCLUDE_DIRS.intersection(p.parts)
+            # known compiled/swap/temp extension
+            or p.suffix in self._EXCLUDE_EXTENSIONS
+            # editor backup file ending with ~
+            or p.name.endswith("~")
+        )
 
     def __call__(self, change, path: str) -> bool:
         """Return True to include the change, False to exclude."""
-        p = Path(path)
-
-        # Exclude if any path component is a known noise directory
-        if self._EXCLUDE_DIRS.intersection(p.parts):
-            return False
-
-        # Exclude by file extension
-        if p.suffix in self._EXCLUDE_EXTENSIONS:
-            return False
-
-        # Exclude editor backup files ending with ~
-        if p.name.endswith("~"):
+        if self.is_noise(path):
             return False
 
         # Delegate to DefaultFilter for its additional checks
         if self._inner is not None:
-            return self._inner(change, path)
+            return bool(self._inner(change, path))
 
         return True
+
+
+@dataclass
+class WatchConfig:
+    """A directory to watch and how its changes are grouped before the callback fires."""
+
+    directory: Path
+    callback: Callable
+    debounce_seconds: float = 5.0
+    watch_filter: Any = None
+    max_pending: int = 100
+    max_debounce_seconds: float = 30.0
+
+
+class _DirectoryWatcher:
+    """Watch one directory with debouncing, size caps, and filtering.
+
+    Debouncing prevents cache thrashing from rapid file changes (IDE indexing,
+    git operations, __pycache__ writes). Changes are accumulated and the
+    callback only fires after ``debounce_seconds`` of quiet.
+
+    Safety caps prevent unbounded memory growth when file changes never stop
+    (e.g. continuous ``__pycache__``/``.pyc`` writes leaking through filters):
+
+    - ``max_pending``: flush immediately when accumulated changes exceed this
+      count, regardless of whether the quiet period has been reached.
+    - ``max_debounce_seconds``: flush after this many seconds since the *first*
+      unprocessed change, even if new changes keep arriving (prevents debounce
+      starvation).
+
+    Filtering uses ``_StrictPythonFilter`` by default, which layers full-path
+    ``__pycache__``/``.pyc`` exclusion on top of ``watchfiles.DefaultFilter``.
+    """
+
+    def __init__(self, config: WatchConfig):
+        self.config = config
+        self._debounce_task: asyncio.Task | None = None
+        self._pending: set = set()
+        self._first_pending_time: float | None = None
+
+    async def run(self) -> None:
+        """Watch the directory until cancelled."""
+        config = self.config
+        watchfiles = _load_watchfiles()
+        if watchfiles is None:
+            logger.warning("watchfiles not installed - file watching disabled")
+            return
+
+        # Use _StrictPythonFilter which does full-path component checks
+        # on top of DefaultFilter -- guards against __pycache__/.pyc leaks
+        watch_filter = config.watch_filter if config.watch_filter is not None else _StrictPythonFilter()
+
+        logger.info(
+            "Starting file watcher for %s (debounce=%ss, max_pending=%s, max_debounce=%ss, filter=%s)",
+            config.directory,
+            config.debounce_seconds,
+            config.max_pending,
+            config.max_debounce_seconds,
+            type(watch_filter).__name__,
+        )
+
+        try:
+            async for changes in watchfiles.awatch(config.directory, watch_filter=watch_filter):
+                await self.on_changes(changes)
+        except asyncio.CancelledError:
+            # Clean up any pending debounce task on shutdown
+            self._cancel_timer()
+            raise
+        except MIXIN_ERRORS as e:
+            logger.error("File watcher error for %s: %s", config.directory, e)
+
+    def _cancel_timer(self) -> None:
+        """Cancel the running debounce timer, if any."""
+        if self._debounce_task and not self._debounce_task.done():
+            self._debounce_task.cancel()
+        self._debounce_task = None
+
+    async def _flush_pending(self) -> None:
+        """Fire the callback with the accumulated changes and reset state."""
+        # Swap out atomically (no await between these lines)
+        changes_to_fire = self._pending
+        self._pending = set()
+        self._first_pending_time = None
+        if not changes_to_fire:
+            return
+        directory = self.config.directory
+        callback = self.config.callback
+        logger.info("Flushing %s changes in %s", len(changes_to_fire), directory)
+        try:
+            if asyncio.iscoroutinefunction(callback):
+                await callback(changes_to_fire)
+            else:
+                callback(changes_to_fire)
+        except MIXIN_ERRORS as e:
+            logger.error("File watcher callback error for %s: %s", directory, e)
+
+    async def _fire_debounced(self) -> None:
+        """Wait for the quiet period, then flush."""
+        await asyncio.sleep(self.config.debounce_seconds)
+        await self._flush_pending()
+
+    async def on_changes(self, changes: set) -> None:
+        """Accumulate a batch of changes and flush now, or (re)start the debounce timer."""
+        config = self.config
+        self._pending.update(changes)
+        now = time.monotonic()
+        if self._first_pending_time is None:
+            self._first_pending_time = now
+
+        logger.debug(
+            "Detected %s file changes in %s, debouncing (%s pending)",
+            len(changes),
+            config.directory,
+            len(self._pending),
+        )
+
+        # --- Safety cap: flush immediately if too many pending ---
+        if len(self._pending) >= config.max_pending:
+            logger.warning(
+                "Pending changes cap (%s) reached for %s, flushing immediately", config.max_pending, config.directory
+            )
+            self._cancel_timer()
+            await self._flush_pending()
+            return
+
+        # --- Safety cap: flush if debounce has been starved too long ---
+        if (now - self._first_pending_time) >= config.max_debounce_seconds:
+            logger.warning(
+                "Max debounce timeout (%ss) reached for %s, flushing %s changes",
+                config.max_debounce_seconds,
+                config.directory,
+                len(self._pending),
+            )
+            self._cancel_timer()
+            await self._flush_pending()
+            return
+
+        # --- Normal debounce: cancel previous timer, start new one ---
+        self._cancel_timer()
+        self._debounce_task = asyncio.create_task(self._fire_debounced())
 
 
 # =============================================================================
@@ -183,7 +346,7 @@ class FileWatcherMixin:
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._file_watchers: list[asyncio.Task] = []
-        self._watch_configs: list[tuple[Path, Callable, float, Any]] = []
+        self._watch_configs: list[WatchConfig] = []
 
     def add_watch(
         self,
@@ -206,19 +369,15 @@ class FileWatcherMixin:
                           watchfiles.DefaultFilter which excludes __pycache__/,
                           .pyc, .git/, editor swap files, etc.
         """
-        self._watch_configs.append(
-            (directory, callback, debounce_seconds, watch_filter)
-        )
+        self._watch_configs.append(WatchConfig(directory, callback, debounce_seconds, watch_filter))
 
     async def start_watchers(self) -> None:
         """Start file watchers for all registered directories."""
-        for directory, callback, debounce_seconds, watch_filter in self._watch_configs:
-            if directory.exists():
+        for config in self._watch_configs:
+            if config.directory.exists():
                 task = asyncio.create_task(
-                    self._watch_directory(
-                        directory, callback, debounce_seconds, watch_filter
-                    ),
-                    name=f"file_watcher_{directory.name}",
+                    self._watch_directory(config),
+                    name=f"file_watcher_{config.directory.name}",
                 )
                 self._file_watchers.append(task)
 
@@ -226,136 +385,14 @@ class FileWatcherMixin:
         """Cancel all file watcher tasks."""
         for watcher in self._file_watchers:
             watcher.cancel()
-        # Await cancellation
-        for watcher in self._file_watchers:
-            try:
-                await watcher
-            except asyncio.CancelledError:
-                pass
+        # Await cancellation; gather re-raises a cancellation of the caller, unlike a swallowed CancelledError
+        await asyncio.gather(*self._file_watchers, return_exceptions=True)
         self._file_watchers.clear()
 
     @staticmethod
-    async def _watch_directory(
-        directory: Path,
-        callback: Callable,
-        debounce_seconds: float = 5.0,
-        watch_filter: Any = None,
-        max_pending: int = 100,
-        max_debounce_seconds: float = 30.0,
-    ) -> None:
-        """Watch a directory for changes with debouncing, size caps, and filtering.
-
-        Debouncing prevents cache thrashing from rapid file changes (IDE indexing,
-        git operations, __pycache__ writes). Changes are accumulated and the
-        callback only fires after ``debounce_seconds`` of quiet.
-
-        Safety caps prevent unbounded memory growth when file changes never stop
-        (e.g. continuous ``__pycache__``/``.pyc`` writes leaking through filters):
-
-        - ``max_pending``: flush immediately when accumulated changes exceed this
-          count, regardless of whether the quiet period has been reached.
-        - ``max_debounce_seconds``: flush after this many seconds since the *first*
-          unprocessed change, even if new changes keep arriving (prevents debounce
-          starvation).
-
-        Filtering uses ``_StrictPythonFilter`` by default, which layers full-path
-        ``__pycache__``/``.pyc`` exclusion on top of ``watchfiles.DefaultFilter``.
-        """
-        debounce_task: asyncio.Task | None = None
-        pending_changes: set = set()
-        first_pending_time: float | None = None
-
-        try:
-            from watchfiles import awatch
-
-            # Use _StrictPythonFilter which does full-path component checks
-            # on top of DefaultFilter -- guards against __pycache__/.pyc leaks
-            if watch_filter is None:
-                watch_filter = _StrictPythonFilter()
-
-            logger.info(
-                f"Starting file watcher for {directory} "
-                f"(debounce={debounce_seconds}s, max_pending={max_pending}, "
-                f"max_debounce={max_debounce_seconds}s, "
-                f"filter={type(watch_filter).__name__})"
-            )
-
-            async def _flush_pending():
-                """Fire callback with accumulated changes and reset state."""
-                nonlocal pending_changes, first_pending_time
-                # Swap out atomically (no await between these lines)
-                changes_to_fire = pending_changes
-                pending_changes = set()
-                first_pending_time = None
-                if changes_to_fire:
-                    logger.info(
-                        f"Flushing {len(changes_to_fire)} changes in {directory}"
-                    )
-                    try:
-                        if asyncio.iscoroutinefunction(callback):
-                            await callback(changes_to_fire)
-                        else:
-                            callback(changes_to_fire)
-                    except Exception as e:
-                        logger.error(
-                            f"File watcher callback error for {directory}: {e}"
-                        )
-
-            async def _fire_debounced():
-                """Wait for quiet period, then flush."""
-                await asyncio.sleep(debounce_seconds)
-                await _flush_pending()
-
-            async for changes in awatch(directory, watch_filter=watch_filter):
-                pending_changes.update(changes)
-                now = time.monotonic()
-                if first_pending_time is None:
-                    first_pending_time = now
-
-                logger.debug(
-                    f"Detected {len(changes)} file changes in {directory}, "
-                    f"debouncing ({len(pending_changes)} pending)"
-                )
-
-                # --- Safety cap: flush immediately if too many pending ---
-                if len(pending_changes) >= max_pending:
-                    logger.warning(
-                        f"Pending changes cap ({max_pending}) reached for "
-                        f"{directory}, flushing immediately"
-                    )
-                    if debounce_task and not debounce_task.done():
-                        debounce_task.cancel()
-                        debounce_task = None
-                    await _flush_pending()
-                    continue
-
-                # --- Safety cap: flush if debounce has been starved too long ---
-                if (now - first_pending_time) >= max_debounce_seconds:
-                    logger.warning(
-                        f"Max debounce timeout ({max_debounce_seconds}s) reached "
-                        f"for {directory}, flushing {len(pending_changes)} changes"
-                    )
-                    if debounce_task and not debounce_task.done():
-                        debounce_task.cancel()
-                        debounce_task = None
-                    await _flush_pending()
-                    continue
-
-                # --- Normal debounce: cancel previous timer, start new one ---
-                if debounce_task and not debounce_task.done():
-                    debounce_task.cancel()
-
-                debounce_task = asyncio.create_task(_fire_debounced())
-
-        except ImportError:
-            logger.warning("watchfiles not installed - file watching disabled")
-        except asyncio.CancelledError:
-            # Clean up any pending debounce task on shutdown
-            if debounce_task and not debounce_task.done():
-                debounce_task.cancel()
-            raise
-        except Exception as e:
-            logger.error(f"File watcher error for {directory}: {e}")
+    async def _watch_directory(config: WatchConfig) -> None:
+        """Watch a directory for changes with debouncing, size caps, and filtering."""
+        await _DirectoryWatcher(config).run()
 
 
 # =============================================================================
@@ -407,17 +444,15 @@ class PeriodicWriterMixin:
         """Stop the periodic state writer and do a final write."""
         if self._state_writer_task and not self._state_writer_task.done():
             self._state_writer_task.cancel()
-            try:
-                await self._state_writer_task
-            except asyncio.CancelledError:
-                pass
+            # gather re-raises a cancellation of the caller, unlike a swallowed CancelledError
+            await asyncio.gather(self._state_writer_task, return_exceptions=True)
             self._state_writer_task = None
 
         # Final state write
         try:
             self.write_state()
-        except Exception as e:
-            logger.error(f"Final state write failed: {e}")
+        except MIXIN_ERRORS as e:
+            logger.error("Final state write failed: %s", e)
 
     async def _state_writer_loop(self) -> None:
         """Periodically write state to disk."""
@@ -427,9 +462,7 @@ class PeriodicWriterMixin:
             try:
                 if shutdown_event:
                     try:
-                        await asyncio.wait_for(
-                            shutdown_event.wait(), timeout=self.state_write_interval
-                        )
+                        await asyncio.wait_for(shutdown_event.wait(), timeout=self.state_write_interval)
                         break  # Shutdown requested
                     except asyncio.TimeoutError:
                         pass
@@ -439,10 +472,8 @@ class PeriodicWriterMixin:
                 self.write_state()
                 logger.debug("Periodic state write complete")
 
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"State writer error: {e}")
+            except MIXIN_ERRORS as e:
+                logger.error("State writer error: %s", e)
                 await asyncio.sleep(self.state_write_interval)
 
 
@@ -471,6 +502,8 @@ class HealthCheckMixin:
             }
     """
 
+    _last_health_check: float = 0.0
+
     def get_health_checks(self) -> dict[str, bool]:
         """Return service-specific health checks.
 
@@ -487,7 +520,7 @@ class HealthCheckMixin:
         Calls get_health_checks() and wraps in the standard envelope.
         """
         timestamp = time.time()
-        self._last_health_check = timestamp  # type: ignore[attr-defined]
+        self._last_health_check = timestamp
 
         # Combine base running check with service-specific checks
         checks = {"running": getattr(self, "is_running", False)}
@@ -499,10 +532,6 @@ class HealthCheckMixin:
         return {
             "healthy": healthy,
             "checks": checks,
-            "message": (
-                f"{name.title()} daemon is healthy"
-                if healthy
-                else f"{name.title()} daemon has issues"
-            ),
+            "message": (f"{name.title()} daemon is healthy" if healthy else f"{name.title()} daemon has issues"),
             "timestamp": timestamp,
         }

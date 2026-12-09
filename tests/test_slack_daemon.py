@@ -1,5 +1,6 @@
 """Tests for the Slack daemon split (services/slack daemon modules)."""
 
+import asyncio
 import sys
 import types
 from types import SimpleNamespace
@@ -63,6 +64,11 @@ def fake_generator(notifier=None):
 def _private(obj, name):
     """Read a private attribute by name (tests only)."""
     return getattr(obj, name)
+
+
+def _set_private(obj, name, value):
+    """Set a private attribute by name (tests only)."""
+    setattr(obj, name, value)
 
 
 def _msg(**overrides):
@@ -406,6 +412,41 @@ def test_constructor_options_and_status(daemon, capsys):
     assert "DRY RUN MODE" in out
     with pytest.raises(TypeError):
         SlackDaemon(bogus=True)
+
+
+async def test_main_loop_propagates_cancellation(daemon):
+    """Cancelling the loop task cancels it instead of ending the loop quietly."""
+    daemon.conn.listener = mock.MagicMock(stats={"polls": 1})
+    daemon.conn.state_db.get_pending_messages = mock.AsyncMock(return_value=[])
+    daemon.parts.ui = mock.MagicMock()
+    _set_private(daemon, "_running", True)
+    task = asyncio.create_task(_private(daemon, "_main_loop")())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert task.cancelled()
+
+
+async def test_main_loop_survives_slack_errors(daemon, monkeypatch):
+    """A recoverable Slack failure is reported, counted for health checks, and the loop keeps going."""
+    daemon.conn.listener = mock.MagicMock(stats={"polls": 1})
+    daemon.conn.state_db.get_pending_messages = mock.AsyncMock(side_effect=[RuntimeError("boom"), []])
+    daemon.parts.ui = mock.MagicMock()
+    _set_private(daemon, "_dbus_handler", mock.MagicMock())
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) == 2:
+            _set_private(daemon, "_running", False)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    _set_private(daemon, "_running", True)
+    await _private(daemon, "_main_loop")()
+    daemon.parts.ui.print_error.assert_called_once_with("boom")
+    _private(daemon, "_dbus_handler").record_api_failure.assert_called_once()
+    assert sleeps == [5, 1]
 
 
 # ---------------------------------------------------------------- response builder
