@@ -4,54 +4,171 @@ import asyncio
 import logging
 from datetime import datetime
 
+import aiosqlite
+
 from tool_modules.aa_meet_bot.src.audio_capture import PulseAudioCapture
+from tool_modules.aa_meet_bot.src.browser_errors import BROWSER_ERRORS
 from tool_modules.aa_meet_bot.src.dynamic_fields import DynamicFields
 from tool_modules.aa_meet_bot.src.notes_state import NotesBotState
 from tool_modules.aa_workflow.src.notification_emitter import notify_meeting_left
 
 logger = logging.getLogger(__name__)
 
+# Failures a cleanup step logs and survives: browser automation, devices and subprocesses, database writes,
+# notifications and malformed data. Anything else is a programming error and stays visible.
+CLEANUP_ERRORS: tuple[type[BaseException], ...] = (
+    *BROWSER_ERRORS,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    LookupError,
+    AttributeError,
+    aiosqlite.Error,
+)
 
-class NotesLifecycleMixin(DynamicFields):  # pylint: disable=too-few-public-methods
-    """Private cleanup paths for NotesBot.
+# Background tasks of a bot, by attribute name without the leading underscore.
+_ALL_TASKS = ("flush_task", "screenshot_task", "browser_monitor_task", "wake_word_check_task", "participant_poll_task")
+_LEAVE_TASKS = ("flush_task", "screenshot_task", "browser_monitor_task", "participant_poll_task")
+_CLOSE_CLEARED_TASKS = ("flush_task", "screenshot_task")
 
-    ``too-few-public-methods`` is disabled because leave_meeting and close are
-    the public API and the rest of this mixin is cleanup helpers. leave_meeting
-    and close are public; this disable is unnecessary if those two count.
-    """
+
+class NotesLifecycleMixin(DynamicFields):
+    """Private cleanup paths for NotesBot, plus its public leave, close and stale-meeting entry points."""
+
+    # ------------------------------------------------------------------
+    # Steps shared by the leave, close and stale-meeting sequences
+    # ------------------------------------------------------------------
+
+    async def _stop_npu_stt(self, prefix: str) -> str | None:
+        """Stop the NPU STT pipeline, which kills its parec process; return what went wrong, if anything."""
+        if not self._npu_stt_pipeline:
+            return None
+        logger.info("%s: Stopping NPU STT pipeline...", prefix)
+        try:
+            await asyncio.wait_for(self._npu_stt_pipeline.stop(), timeout=5.0)
+            logger.info("%s: NPU STT pipeline stopped", prefix)
+            return None
+        except asyncio.TimeoutError:
+            logger.warning("%s: Timeout stopping NPU STT pipeline", prefix)
+            return "NPU STT timeout"
+        except CLEANUP_ERRORS as e:
+            logger.warning("%s: Error stopping NPU STT: %s", prefix, e, exc_info=True)
+            return f"NPU STT error: {e}"
+        finally:
+            self.__dict__["_npu_stt_pipeline"] = None
+
+    async def _kill_audio_captures(self, prefix: str) -> str | None:
+        """Kill any remaining audio capture processes; return what went wrong, if anything."""
+        try:
+            killed = await PulseAudioCapture.kill_all_captures()
+            if killed > 0:
+                logger.info("%s: Killed %s orphaned audio capture processes", prefix, killed)
+            return None
+        except CLEANUP_ERRORS as e:
+            logger.warning("%s: Error killing audio captures: %s", prefix, e, exc_info=True)
+            return f"Audio capture kill error: {e}"
+
+    async def _cancel_background_tasks(
+        self, prefix: str, names: tuple[str, ...], cleared: tuple[str, ...]
+    ) -> list[str]:
+        """Cancel the named background tasks, wait for them briefly and clear the given references."""
+        errors = []
+        for name in names:
+            task = getattr(self, f"_{name}", None)
+            if not task or task.done():
+                continue
+            logger.info("%s: Cancelling %s...", prefix, name)
+            task.cancel()
+            # asyncio.wait neither raises the task's cancellation nor swallows a cancellation of this coroutine
+            done, _pending = await asyncio.wait({task}, timeout=2.0)
+            if task in done and not task.cancelled() and task.exception():
+                logger.warning("%s: %s cancel error: %s", prefix, name, task.exception())
+                errors.append(f"{name} cancel error: {task.exception()}")
+        for name in cleared:
+            self.__dict__[f"_{name}"] = None
+        return errors
+
+    async def _stop_video_daemon(self, prefix: str) -> str | None:
+        """Stop the video daemon integration; return what went wrong, if anything."""
+        if not self._video_daemon_active:
+            return None
+        logger.info("%s: Stopping video daemon integration...", prefix)
+        try:
+            await asyncio.wait_for(self._stop_video_integration(), timeout=5.0)
+            logger.info("%s: Video daemon stopped", prefix)
+            return None
+        except asyncio.TimeoutError:
+            logger.warning("%s: Timeout stopping video daemon", prefix)
+            return "Video daemon timeout"
+        except CLEANUP_ERRORS as e:
+            logger.warning("%s: Error stopping video integration: %s", prefix, e, exc_info=True)
+            return f"Video daemon error: {e}"
+
+    async def _flush_remaining_buffer(self, prefix: str) -> None:
+        """Flush what is left of the transcript buffer."""
+        try:
+            await self._flush_buffer()
+        except CLEANUP_ERRORS as e:
+            logger.warning("%s: Failed to flush buffer: %s", prefix, e, exc_info=True)
+
+    async def _mark_meeting_completed(self, prefix: str, ended_at: datetime) -> None:
+        """Record the meeting as completed in the database."""
+        if not (self.db and self.state.meeting_id):
+            return
+        try:
+            await self.db.update_meeting(self.state.meeting_id, status="completed", actual_end=ended_at)
+            logger.info("%s: Meeting %s marked as completed", prefix, self.state.meeting_id)
+        except CLEANUP_ERRORS as e:
+            logger.warning("%s: Failed to update meeting record: %s", prefix, e, exc_info=True)
+
+    async def _close_controller(
+        self, prefix: str, restore_browser_audio: bool, force_kill_on_timeout: bool
+    ) -> str | None:
+        """Close the browser controller, which cleans up its per-instance audio devices.
+
+        ``restore_browser_audio`` is False for a normal exit (the user's Chrome was not affected) and True when
+        the meeting died unexpectedly. Returns what went wrong, if anything.
+        """
+        if not self._controller:
+            return None
+        logger.info("%s: Closing browser controller...", prefix)
+        try:
+            await asyncio.wait_for(self._controller.close(restore_browser_audio=restore_browser_audio), timeout=10.0)
+            logger.info("%s: Browser controller closed", prefix)
+            return None
+        except asyncio.TimeoutError:
+            logger.warning("%s: Timeout closing controller", prefix)
+            if force_kill_on_timeout:
+                await self._force_kill_controller()
+            return None
+        except CLEANUP_ERRORS as e:
+            logger.warning("%s: Error closing controller: %s", prefix, e, exc_info=True)
+            return f"Controller close error: {e}"
+        finally:
+            self.__dict__["_controller"] = None
+
+    async def _force_kill_controller(self) -> None:
+        """Kill the browser controller's processes, best effort."""
+        logger.warning("Force killing the browser controller...")
+        try:
+            await self._controller.force_kill()
+        except CLEANUP_ERRORS:
+            logger.debug("Ignored error during best-effort step", exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Stale meeting cleanup
+    # ------------------------------------------------------------------
 
     async def _finish_stale_cleanup(self, cleanup_errors) -> None:
         """Continue a cleanup sequence."""
         # 6. Update meeting record as ended
-        if self.db and self.state.meeting_id:
-            try:
-                await self.db.update_meeting(
-                    self.state.meeting_id,
-                    status="completed",
-                    actual_end=datetime.now().astimezone(),
-                )
-                logger.info("CLEANUP: Meeting %s marked as completed", self.state.meeting_id)
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.warning("CLEANUP: Failed to update meeting record: %s", e, exc_info=True)
+        await self._mark_meeting_completed("CLEANUP", datetime.now().astimezone())
 
         # 7. Close the browser controller - this cleans up per-instance audio devices
         # restore_browser_audio=True because the meeting died unexpectedly
-        if self._controller:
-            logger.info("CLEANUP: Closing browser controller...")
-            try:
-                await asyncio.wait_for(self._controller.close(restore_browser_audio=True), timeout=10.0)
-                logger.info("CLEANUP: Browser controller closed")
-            except asyncio.TimeoutError:
-                logger.warning("CLEANUP: Timeout closing controller, force killing...")
-                try:
-                    await self._controller.force_kill()
-                except Exception:  # pylint: disable=broad-exception-caught
-                    logger.debug("Ignored error during best-effort step", exc_info=True)
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.warning("CLEANUP: Error closing controller: %s", e, exc_info=True)
-                cleanup_errors.append(f"Controller close error: {e}")
-            finally:
-                self.__dict__["_controller"] = None
+        error = await self._close_controller("CLEANUP", restore_browser_audio=True, force_kill_on_timeout=True)
+        if error:
+            cleanup_errors.append(error)
 
         # 8. FINAL: Clean up ANY remaining orphaned devices system-wide
         # This is the safety net that catches anything we missed
@@ -86,11 +203,7 @@ class NotesLifecycleMixin(DynamicFields):  # pylint: disable=too-few-public-meth
         """
         await self._cleanup_stale_meeting()
 
-    # Live flow kept together after the duplicate copy was removed.
-    # pylint: disable-next=too-many-branches,too-many-statements
-    async def _cleanup_stale_meeting(
-        self,
-    ) -> None:
+    async def _cleanup_stale_meeting(self) -> None:
         """Clean up state from a meeting where the browser was closed unexpectedly.
 
         This is called when:
@@ -110,97 +223,45 @@ class NotesLifecycleMixin(DynamicFields):  # pylint: disable=too-few-public-meth
         logger.info("CLEANUP: Starting stale meeting cleanup...")
         logger.info("=" * 60)
 
-        # Track what we're cleaning up
-        cleanup_errors = []
-
         # 1. FIRST: Stop NPU STT pipeline - this kills the parec process
         # This MUST happen before closing the controller to ensure the parec
         # process is killed while we still have the PID reference
-        if self._npu_stt_pipeline:
-            logger.info("CLEANUP: Stopping NPU STT pipeline...")
-            try:
-                await asyncio.wait_for(self._npu_stt_pipeline.stop(), timeout=5.0)
-                logger.info("CLEANUP: NPU STT pipeline stopped successfully")
-            except asyncio.TimeoutError:
-                logger.warning("CLEANUP: Timeout stopping NPU STT pipeline")
-                cleanup_errors.append("NPU STT timeout")
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.warning("CLEANUP: Error stopping NPU STT: %s", e, exc_info=True)
-                cleanup_errors.append(f"NPU STT error: {e}")
-            finally:
-                self.__dict__["_npu_stt_pipeline"] = None
-
         # 2. Kill any remaining audio capture processes from this session
-        try:
-            killed = await PulseAudioCapture.kill_all_captures()
-            if killed > 0:
-                logger.info("CLEANUP: Force-killed %s orphaned audio capture processes", killed)
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            logger.warning("CLEANUP: Error killing audio captures: %s", e, exc_info=True)
-            cleanup_errors.append(f"Audio capture kill error: {e}")
-
-        # 3. Cancel all background tasks
-        tasks_to_cancel = [
-            ("flush_task", self._flush_task),
-            ("screenshot_task", getattr(self, "_screenshot_task", None)),
-            ("browser_monitor_task", getattr(self, "_browser_monitor_task", None)),
-            ("wake_word_check_task", getattr(self, "_wake_word_check_task", None)),
-            ("participant_poll_task", getattr(self, "_participant_poll_task", None)),
-        ]
-
-        for _task_name, task in tasks_to_cancel:
-            if task and not task.done():
-                logger.info("CLEANUP: Cancelling %s...", _task_name)
-                task.cancel()
-                try:
-                    await asyncio.wait_for(task, timeout=2.0)
-                except (asyncio.CancelledError, asyncio.TimeoutError):
-                    pass
-                except Exception as e:  # pylint: disable=broad-exception-caught
-                    logger.warning("CLEANUP: %s cancel error: %s", _task_name, e, exc_info=True)
-                    cleanup_errors.append(f"{_task_name} cancel error: {e}")
-
-        # Clear task references
-        self.__dict__["_flush_task"] = None
-        self.__dict__["_screenshot_task"] = None
-        self.__dict__["_browser_monitor_task"] = None
-        if hasattr(self, "_wake_word_check_task"):
-            self.__dict__["_wake_word_check_task"] = None
-        if hasattr(self, "_participant_poll_task"):
-            self.__dict__["_participant_poll_task"] = None
-
+        # 3. Cancel all background tasks and clear their references
         # 4. Stop video daemon integration
-        if self._video_daemon_active:
-            logger.info("CLEANUP: Stopping video daemon integration...")
-            try:
-                await asyncio.wait_for(self._stop_video_integration(), timeout=5.0)
-                logger.info("CLEANUP: Video daemon stopped")
-            except asyncio.TimeoutError:
-                logger.warning("CLEANUP: Timeout stopping video daemon")
-                cleanup_errors.append("Video daemon timeout")
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.warning("CLEANUP: Error stopping video integration: %s", e, exc_info=True)
-                cleanup_errors.append(f"Video daemon error: {e}")
+        step_errors = [
+            await self._stop_npu_stt("CLEANUP"),
+            await self._kill_audio_captures("CLEANUP"),
+            *await self._cancel_background_tasks("CLEANUP", _ALL_TASKS, _ALL_TASKS),
+            await self._stop_video_daemon("CLEANUP"),
+        ]
+        cleanup_errors = [error for error in step_errors if error]
 
         # 5. Flush any remaining transcript buffer
-        try:
-            await self._flush_buffer()
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            logger.warning("CLEANUP: Failed to flush buffer: %s", e, exc_info=True)
+        await self._flush_remaining_buffer("CLEANUP")
 
         await self._finish_stale_cleanup(cleanup_errors)
+
+    # ------------------------------------------------------------------
+    # Normal leave
+    # ------------------------------------------------------------------
+
+    async def _leave_via_browser(self) -> None:
+        """Leave the meeting through browser automation."""
+        if not self._controller:
+            return
+        logger.info("LEAVE: Leaving meeting via browser...")
+        try:
+            await asyncio.wait_for(self._controller.leave_meeting(), timeout=10.0)
+        except asyncio.TimeoutError:
+            logger.warning("LEAVE: Timeout leaving meeting")
+        except CLEANUP_ERRORS as e:
+            logger.warning("LEAVE: Error leaving meeting: %s", e, exc_info=True)
 
     async def _finish_leave(self) -> dict:
         """Continue a cleanup sequence."""
         # 6. Leave the meeting (browser automation)
-        if self._controller:
-            logger.info("LEAVE: Leaving meeting via browser...")
-            try:
-                await asyncio.wait_for(self._controller.leave_meeting(), timeout=10.0)
-            except asyncio.TimeoutError:
-                logger.warning("LEAVE: Timeout leaving meeting")
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.warning("LEAVE: Error leaving meeting: %s", e, exc_info=True)
+        await self._leave_via_browser()
 
         # 7. Build result before cleanup
         result = {
@@ -210,36 +271,17 @@ class NotesLifecycleMixin(DynamicFields):  # pylint: disable=too-few-public-meth
             "captions_captured": self.state.captions_captured,
         }
 
-        if self.db and self.state.meeting_id:
-            now = datetime.now().astimezone()
+        now = datetime.now().astimezone()
+        if self.db and self.state.meeting_id and self.state.joined_at:
+            duration = now - self.state.joined_at
+            result["duration_minutes"] = round(duration.total_seconds() / 60, 1)
 
-            # Calculate duration
-            if self.state.joined_at:
-                duration = now - self.state.joined_at
-                result["duration_minutes"] = round(duration.total_seconds() / 60, 1)
-
-            # Update meeting status
-            try:
-                await self.db.update_meeting(
-                    self.state.meeting_id,
-                    status="completed",
-                    actual_end=now,
-                )
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.warning("LEAVE: Failed to update meeting record: %s", e, exc_info=True)
+        # Update meeting status
+        await self._mark_meeting_completed("LEAVE", now)
 
         # 8. Close browser controller (this cleans up per-instance devices)
         # restore_browser_audio=False for normal exit (user's Chrome wasn't affected)
-        if self._controller:
-            logger.info("LEAVE: Closing browser controller...")
-            try:
-                await asyncio.wait_for(self._controller.close(restore_browser_audio=False), timeout=10.0)
-            except asyncio.TimeoutError:
-                logger.warning("LEAVE: Timeout closing controller")
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.warning("LEAVE: Error closing controller: %s", e, exc_info=True)
-            finally:
-                self.__dict__["_controller"] = None
+        await self._close_controller("LEAVE", restore_browser_audio=False, force_kill_on_timeout=False)
 
         # 9. Emit toast notification
         try:
@@ -248,7 +290,7 @@ class NotesLifecycleMixin(DynamicFields):  # pylint: disable=too-few-public-meth
                 result.get("duration_minutes", 0),
                 result.get("captions_captured", 0),
             )
-        except Exception:  # pylint: disable=broad-exception-caught
+        except CLEANUP_ERRORS:
             logger.debug("Ignored error during best-effort step", exc_info=True)
 
         # 10. FINAL: Clean up any orphaned devices (safety net)
@@ -263,8 +305,6 @@ class NotesLifecycleMixin(DynamicFields):  # pylint: disable=too-few-public-meth
 
         return result
 
-    # Live flow kept together after the duplicate copy was removed.
-    # pylint: disable-next=too-many-branches
     async def leave_meeting(self, generate_summary: bool = True) -> dict:
         """
         Leave the meeting and finalize notes.
@@ -290,65 +330,25 @@ class NotesLifecycleMixin(DynamicFields):  # pylint: disable=too-few-public-meth
 
         # 1. FIRST: Stop NPU STT pipeline - this kills the parec process
         # Must happen before closing controller to ensure clean shutdown
-        if self._npu_stt_pipeline:
-            logger.info("LEAVE: Stopping NPU STT pipeline...")
-            try:
-                await asyncio.wait_for(self._npu_stt_pipeline.stop(), timeout=5.0)
-                logger.info("LEAVE: NPU STT pipeline stopped")
-            except asyncio.TimeoutError:
-                logger.warning("LEAVE: Timeout stopping NPU STT pipeline")
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.warning("LEAVE: Error stopping NPU STT: %s", e, exc_info=True)
-            finally:
-                self.__dict__["_npu_stt_pipeline"] = None
+        await self._stop_npu_stt("LEAVE")
 
         # 2. Kill any remaining audio capture processes
-        try:
-            killed = await PulseAudioCapture.kill_all_captures()
-            if killed > 0:
-                logger.info("LEAVE: Killed %s audio capture processes", killed)
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            logger.warning("LEAVE: Error killing audio captures: %s", e, exc_info=True)
+        await self._kill_audio_captures("LEAVE")
 
         # 3. Cancel background tasks
-        tasks_to_cancel = [
-            ("flush_task", self._flush_task),
-            ("screenshot_task", getattr(self, "_screenshot_task", None)),
-            ("browser_monitor_task", getattr(self, "_browser_monitor_task", None)),
-            ("participant_poll_task", getattr(self, "_participant_poll_task", None)),
-        ]
-
-        for _task_name, task in tasks_to_cancel:
-            if task and not task.done():
-                task.cancel()
-                try:
-                    await asyncio.wait_for(task, timeout=2.0)
-                except (asyncio.CancelledError, asyncio.TimeoutError):
-                    pass
-
-        self.__dict__["_flush_task"] = None
-        self.__dict__["_screenshot_task"] = None
-        self.__dict__["_browser_monitor_task"] = None
-        if hasattr(self, "_participant_poll_task"):
-            self.__dict__["_participant_poll_task"] = None
+        await self._cancel_background_tasks("LEAVE", _LEAVE_TASKS, _LEAVE_TASKS)
 
         # 4. Stop video daemon integration
-        if self._video_daemon_active:
-            logger.info("LEAVE: Stopping video daemon...")
-            try:
-                await asyncio.wait_for(self._stop_video_integration(), timeout=5.0)
-            except asyncio.TimeoutError:
-                logger.warning("LEAVE: Timeout stopping video daemon")
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.warning("LEAVE: Error stopping video daemon: %s", e, exc_info=True)
+        await self._stop_video_daemon("LEAVE")
 
         # 5. Final buffer flush
-        try:
-            await self._flush_buffer()
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            logger.warning("LEAVE: Failed to flush buffer: %s", e, exc_info=True)
+        await self._flush_remaining_buffer("LEAVE")
 
         return await self._finish_leave()
+
+    # ------------------------------------------------------------------
+    # Close
+    # ------------------------------------------------------------------
 
     async def _close_meeting_and_browser(self) -> None:
         """Continue a cleanup sequence."""
@@ -360,25 +360,12 @@ class NotesLifecycleMixin(DynamicFields):  # pylint: disable=too-few-public-meth
             except asyncio.TimeoutError:
                 logger.warning("CLOSE: Timeout leaving meeting, forcing cleanup...")
                 await self._cleanup_stale_meeting()
-            except Exception as e:  # pylint: disable=broad-exception-caught
+            except CLEANUP_ERRORS as e:
                 logger.warning("CLOSE: Error leaving meeting: %s", e, exc_info=True)
                 await self._cleanup_stale_meeting()
 
         # 5. Close browser controller if still open
-        if self._controller:
-            logger.info("CLOSE: Closing browser controller...")
-            try:
-                await asyncio.wait_for(self._controller.close(restore_browser_audio=True), timeout=10.0)
-            except asyncio.TimeoutError:
-                logger.warning("CLOSE: Timeout closing controller, force killing...")
-                try:
-                    await self._controller.force_kill()
-                except Exception:  # pylint: disable=broad-exception-caught
-                    logger.debug("Ignored error during best-effort step", exc_info=True)
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                logger.warning("CLOSE: Error closing browser controller: %s", e, exc_info=True)
-            finally:
-                self.__dict__["_controller"] = None
+        await self._close_controller("CLOSE", restore_browser_audio=True, force_kill_on_timeout=True)
 
         # 6. FINAL: Clean up any remaining orphaned devices system-wide
         await self._run_orphan_cleanup("SHUTDOWN")
@@ -405,44 +392,12 @@ class NotesLifecycleMixin(DynamicFields):  # pylint: disable=too-few-public-meth
         logger.info("=" * 60)
 
         # 1. Stop NPU STT pipeline FIRST (kills parec processes)
-        if self._npu_stt_pipeline:
-            logger.info("CLOSE: Stopping NPU STT pipeline...")
-            try:
-                await asyncio.wait_for(self._npu_stt_pipeline.stop(), timeout=5.0)
-            except (  # pylint: disable=broad-exception-caught
-                asyncio.TimeoutError,
-                Exception,
-            ) as e:
-                logger.warning("CLOSE: Error stopping NPU STT: %s", e, exc_info=True)
-            finally:
-                self.__dict__["_npu_stt_pipeline"] = None
+        await self._stop_npu_stt("CLOSE")
 
         # 2. Kill any remaining audio capture processes
-        try:
-            killed = await PulseAudioCapture.kill_all_captures()
-            if killed > 0:
-                logger.info("CLOSE: Killed %s orphaned audio capture processes", killed)
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            logger.warning("CLOSE: Error killing audio captures: %s", e, exc_info=True)
+        await self._kill_audio_captures("CLOSE")
 
         # 3. Cancel all background tasks
-        tasks_to_cancel = [
-            ("flush_task", self._flush_task),
-            ("screenshot_task", getattr(self, "_screenshot_task", None)),
-            ("browser_monitor_task", getattr(self, "_browser_monitor_task", None)),
-            ("wake_word_check_task", getattr(self, "_wake_word_check_task", None)),
-            ("participant_poll_task", getattr(self, "_participant_poll_task", None)),
-        ]
-
-        for _task_name, task in tasks_to_cancel:
-            if task and not task.done():
-                task.cancel()
-                try:
-                    await asyncio.wait_for(task, timeout=2.0)
-                except (asyncio.CancelledError, asyncio.TimeoutError):
-                    pass
-
-        self.__dict__["_flush_task"] = None
-        self.__dict__["_screenshot_task"] = None
+        await self._cancel_background_tasks("CLOSE", _ALL_TASKS, _CLOSE_CLEARED_TASKS)
 
         await self._close_meeting_and_browser()
