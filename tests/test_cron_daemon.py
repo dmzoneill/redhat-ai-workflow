@@ -57,7 +57,7 @@ class FakeScheduler:
         self.executed = []
         self.reloaded = 0
 
-    async def _execute_job(self, job_name, skill, inputs, notify):
+    async def execute_job(self, job_name, skill, inputs, notify):
         """Record how the daemon asked for a job to be executed."""
         self.executed.append((job_name, skill, inputs, notify))
         if job_name == "broken":

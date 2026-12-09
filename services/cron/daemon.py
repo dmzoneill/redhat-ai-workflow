@@ -38,7 +38,6 @@ import sys
 import tempfile
 import time
 from datetime import datetime
-from operator import attrgetter
 from pathlib import Path
 from typing import Any
 
@@ -277,7 +276,7 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                     skill = job_config.get("skill")
                     inputs = job_config.get("inputs", {})
                     notify = job_config.get("notify", ["memory"])
-                    await attrgetter("_execute_job")(self._scheduler)(job_name, skill, inputs, notify)
+                    await self._scheduler.execute_job(job_name, skill, inputs, notify)
                     return {"success": True, "job": job_name}
 
             return {"success": False, "error": f"Job not found: {job_name}"}
