@@ -34,6 +34,7 @@ class FakeSlack:
         self.channel_ids = []
         self.channel_info = {}
         self.members = {"success": True, "users": []}
+        self.members_error = None
         self.fail = None
         self.member_calls = []
 
@@ -54,8 +55,8 @@ class FakeSlack:
     async def list_channel_members_and_cache(self, channel_id, count):
         """Record the call and return the scripted members response."""
         self.member_calls.append((channel_id, count))
-        if isinstance(self.members, BaseException):
-            raise self.members
+        if self.members_error is not None:
+            raise self.members_error
         return self.members
 
 
@@ -196,7 +197,7 @@ async def test_sync_channel_members_raises_and_backs_off_on_errors(sync):
     with pytest.raises(ValueError, match="Unknown error"):
         await _private(sync, "_sync_channel_members")("C1", "dev")
     assert sync.stats.activity.rate_limit_hits == 1
-    sync.slack_client.members = RuntimeError("api")
+    sync.slack_client.members_error = RuntimeError("api")
     with pytest.raises(RuntimeError):
         await _private(sync, "_sync_channel_members")("C1", "dev")
 
