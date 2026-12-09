@@ -69,17 +69,36 @@ ALLOWED_ORDER_COLUMNS = frozenset(
     }
 )
 
-# Exact-match filters get_findings accepts, and the optional-filter query built from them. Every filter is
-# a "(? = 0 OR column = ?)" test bound to parameters, so the SQL never contains a caller-supplied value.
+# Exact-match filters get_findings accepts
 _EXACT_FILTERS = ("loop", "file", "category", "severity", "status")
-_FINDINGS_QUERY = (
-    "SELECT * FROM findings WHERE "
-    + " AND ".join(f"(? = 0 OR {column} = ?)" for column in _EXACT_FILTERS)
-    + " AND (? = 0 OR file LIKE ?) AND (? = 0 OR description LIKE ?)"
-    + " ORDER BY {order} LIMIT ? OFFSET ?"
-)
-# One complete, constant statement per whitelisted ordering
-_FINDINGS_QUERIES = {order: _FINDINGS_QUERY.format(order=order) for order in ALLOWED_ORDER_COLUMNS}
+
+# The one statement get_findings runs. Every filter is a "(:has_x = 0 OR column = :x)" test and the ordering
+# is a set of CASE terms keyed on :sort / :descending (only the matching pair yields a value), so all caller
+# input is bound as parameters and the SQL text is constant.
+_FINDINGS_SQL = """
+SELECT * FROM findings
+WHERE (:has_loop = 0 OR loop = :loop)
+  AND (:has_file = 0 OR file = :file)
+  AND (:has_category = 0 OR category = :category)
+  AND (:has_severity = 0 OR severity = :severity)
+  AND (:has_status = 0 OR status = :status)
+  AND (:has_file_like = 0 OR file LIKE :file_like)
+  AND (:has_description_like = 0 OR description LIKE :description_like)
+ORDER BY
+  CASE WHEN :sort = 'detected_at' AND :descending = 0 THEN detected_at END ASC,
+  CASE WHEN :sort = 'detected_at' AND :descending = 1 THEN detected_at END DESC,
+  CASE WHEN :sort = 'severity' AND :descending = 0 THEN severity END ASC,
+  CASE WHEN :sort = 'severity' AND :descending = 1 THEN severity END DESC,
+  CASE WHEN :sort = 'category' AND :descending = 0 THEN category END ASC,
+  CASE WHEN :sort = 'category' AND :descending = 1 THEN category END DESC,
+  CASE WHEN :sort = 'status' AND :descending = 0 THEN status END ASC,
+  CASE WHEN :sort = 'status' AND :descending = 1 THEN status END DESC,
+  CASE WHEN :sort = 'file' AND :descending = 0 THEN file END ASC,
+  CASE WHEN :sort = 'file' AND :descending = 1 THEN file END DESC,
+  CASE WHEN :sort = 'loop' AND :descending = 0 THEN loop END ASC,
+  CASE WHEN :sort = 'loop' AND :descending = 1 THEN loop END DESC
+LIMIT :limit OFFSET :offset
+"""
 _DEFAULT_ORDER = "detected_at DESC"
 
 # Statements update_status runs, by the status being set
@@ -323,16 +342,19 @@ class SlopDatabase:
         db = await self._connection()
 
         filters = filters or {}
-        params: list[Any] = []
-        for column in _EXACT_FILTERS:
-            params.extend([int(column in filters), filters.get(column)])
-        for field in ("file_like", "description_like"):
-            params.extend([int(field in filters), f"%{filters.get(field)}%"])
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        for field in (*_EXACT_FILTERS, "file_like", "description_like"):
+            value = filters.get(field)
+            params[field] = f"%{value}%" if field.endswith("_like") else value
+            params[f"has_{field}"] = int(field in filters)
 
-        query = _FINDINGS_QUERIES.get(order_by) or _FINDINGS_QUERIES[_DEFAULT_ORDER]
-        params.extend([limit, offset])
+        if order_by not in ALLOWED_ORDER_COLUMNS:
+            order_by = _DEFAULT_ORDER
+        sort, _, direction = order_by.partition(" ")
+        params["sort"] = sort
+        params["descending"] = int(direction == "DESC")
 
-        async with db.execute(query, params) as cursor:
+        async with db.execute(_FINDINGS_SQL, params) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
