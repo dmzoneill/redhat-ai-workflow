@@ -46,8 +46,20 @@ ANALYSIS_ERRORS: tuple[type[Exception], ...] = (*CALLBACK_ERRORS, sqlite3.Error)
 
 
 @dataclass
-class SlopOptions:
-    """Settings the Slop daemon passes on to its orchestrator."""
+class _DaemonFlags:
+    """The generic daemon flags, first in the constructor's positional order."""
+
+    verbose: bool = False
+    enable_dbus: bool = False
+
+
+@dataclass
+class SlopOptions(_DaemonFlags):
+    """
+    Every SlopDaemon constructor argument, in the constructor's positional order.
+
+    The daemon flags come first, then the settings the daemon passes on to its orchestrator.
+    """
 
     max_parallel: int = 3
     codebase_path: str | None = None
@@ -86,24 +98,22 @@ class SlopDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
     object_path = "/com/aiworkflow/BotSlop"
     interface_name = "com.aiworkflow.BotSlop"
 
-    def __init__(self, verbose: bool = False, enable_dbus: bool = False, *options: Any, **kw_options: Any):
+    def __init__(self, *args: Any, **kwargs: Any):
         """
         Initialize the Slop Bot daemon.
 
-        Args:
-            verbose: Enable verbose logging
-            enable_dbus: Enable D-Bus interface
-            *options: Further positional options, in the order max_parallel, codebase_path,
-                db_path, preferred_backend (the original signature order)
-            **kw_options: The same options by keyword (see SlopOptions): max_parallel (maximum
-                concurrent analysis loops), codebase_path (codebase to analyze), db_path (SQLite
-                database) and preferred_backend (preferred LLM backend)
+        The arguments are those of SlopOptions, positionally or by keyword, in this order:
+        verbose (enable verbose logging), enable_dbus (enable the D-Bus interface),
+        max_parallel (maximum concurrent analysis loops), codebase_path (codebase to
+        analyze), db_path (SQLite database) and preferred_backend (preferred LLM backend).
+        Unknown, extra or duplicated arguments raise TypeError.
         """
-        BaseDaemon.__init__(self, verbose=verbose, enable_dbus=enable_dbus)
+        options = SlopOptions(*args, **kwargs)
+        BaseDaemon.__init__(self, verbose=options.verbose, enable_dbus=options.enable_dbus)
         DaemonDBusBase.__init__(self)
         SleepWakeAwareDaemon.__init__(self)
 
-        self._options = SlopOptions(*options, **kw_options)
+        self._options = options
         self._options.codebase_path = self._options.codebase_path or str(Path.cwd())
 
         self._orchestrator: SlopOrchestrator | None = None
