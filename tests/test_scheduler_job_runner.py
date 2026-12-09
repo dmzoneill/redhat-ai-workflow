@@ -17,11 +17,17 @@ from tool_modules.aa_workflow.src.scheduler_failures import (
     TIMEOUT_MARKERS,
     classify_failure,
 )
+from tool_modules.aa_workflow.src.scheduler_job_runner import JobOutcome
 
 
 def _private(obj, name):
     """Read a private attribute by name (tests only)."""
     return getattr(obj, name)
+
+
+def _outcome(success: bool, output: str | None, error: str | None) -> JobOutcome:
+    """Build a job outcome the way the runner does."""
+    return {"success": success, "output": output, "error": error, "retry": {}}
 
 
 @pytest.fixture(name="scheduler")
@@ -161,23 +167,33 @@ async def test_execute_job_sends_notifications(scheduler, attempts):
     )
 
 
+async def test_send_notifications_passes_the_outcome_fields_to_the_callback(scheduler):
+    """The callback is called directly with the outcome's fields as keyword arguments."""
+    callback = AsyncMock()
+    scheduler.notification_callback = callback
+    await _private(scheduler, "_send_notifications")("job", "skill", _outcome(False, None, "boom"), ["slack", "email"])
+    callback.assert_awaited_once_with(
+        job_name="job", skill="skill", success=False, output=None, error="boom", channels=["slack", "email"]
+    )
+
+
 async def test_send_notifications_without_callback_does_nothing(scheduler):
     """No callback means no notification and no error."""
     scheduler.notification_callback = None
-    await _private(scheduler, "_send_notifications")("job", "skill", True, "out", None, ["slack"])
+    await _private(scheduler, "_send_notifications")("job", "skill", _outcome(True, "out", None), ["slack"])
 
 
 async def test_send_notifications_swallows_expected_callback_errors(scheduler):
     """A failing callback is logged, not raised."""
     scheduler.notification_callback = AsyncMock(side_effect=RuntimeError("down"))
-    await _private(scheduler, "_send_notifications")("job", "skill", False, None, "err", ["slack"])
+    await _private(scheduler, "_send_notifications")("job", "skill", _outcome(False, None, "err"), ["slack"])
 
 
 async def test_send_notifications_lets_programming_errors_propagate(scheduler):
     """An unexpected callback error is not swallowed."""
     scheduler.notification_callback = AsyncMock(side_effect=ZeroDivisionError("bug"))
     with pytest.raises(ZeroDivisionError):
-        await _private(scheduler, "_send_notifications")("job", "skill", True, "out", None, ["slack"])
+        await _private(scheduler, "_send_notifications")("job", "skill", _outcome(True, "out", None), ["slack"])
 
 
 async def test_run_with_claude_cli_options(scheduler, monkeypatch):

@@ -94,7 +94,16 @@ def _cron_session_name(skill: str) -> str:
     return f"cron-{safe_skill}-{now.strftime('%Y%m%d')}-{now.strftime('%H%M%S')}"
 
 
-def _fresh_outcome() -> dict:
+class JobOutcome(TypedDict):
+    """The result of running a job, including its retry bookkeeping."""
+
+    success: bool
+    error: str | None
+    output: str | None
+    retry: dict[str, Any]
+
+
+def _fresh_outcome() -> JobOutcome:
     return {
         "success": False,
         "error": None,
@@ -159,7 +168,7 @@ def _safe_notify(callback) -> None:
         logger.debug("Suppressed error: %s", exc)
 
 
-def _notify_finished(job_name: str, skill: str, outcome: dict, started: float) -> None:
+def _notify_finished(job_name: str, skill: str, outcome: JobOutcome, started: float) -> None:
     if outcome["success"]:
         notify_cron_job_completed(job_name, skill, (time.time() - started))
         return
@@ -412,9 +421,7 @@ class JobRunner:
         _safe_notify(lambda: _notify_finished(job_name, skill, outcome, started))
         self._store_execution(job_name, skill, session_name, started, outcome)
         if notify and self.notification_callback:
-            await self._send_notifications(
-                job_name, skill, outcome["success"], outcome["output"], outcome["error"], notify
-            )
+            await self._send_notifications(job_name, skill, outcome, notify)
 
     def _announce_job(self, job_name, skill, persona, session_name):
         persona_info = f", persona: {persona}" if persona else ""
@@ -429,7 +436,7 @@ class JobRunner:
             f"_execute_job called: job={job_name}, skill={skill}, persona={persona}, session={session_name}"
         )
 
-    async def _run_attempts(self, plan, request) -> dict:
+    async def _run_attempts(self, plan, request) -> JobOutcome:
         use_cli = self.config.execution_mode == "claude_cli"
         cli_path = shutil.which("claude") if use_cli else None
         outcome = _fresh_outcome()
@@ -634,27 +641,27 @@ class JobRunner:
         self,
         job_name: str,
         skill: str,
-        *result: *tuple[bool, str | None, str | None, list[str]],
+        outcome: JobOutcome,
+        notify_channels: list[str],
     ):
         """Send notifications for job completion.
 
         Args:
             job_name: Name of the cron job
             skill: Skill that ran
-            result: success flag, output, error and the notification channels, in that order
+            outcome: The job's result (success flag, output and error)
+            notify_channels: Channels to notify
         """
-        success, output, error, notify_channels = result
         if not self.notification_callback:
             return
         try:
-            payload = {
-                "job_name": job_name,
-                "skill": skill,
-                "success": success,
-                "output": output,
-                "error": error,
-                "channels": notify_channels,
-            }
-            await self.notification_callback(**payload)
+            await self.notification_callback(
+                job_name=job_name,
+                skill=skill,
+                success=outcome["success"],
+                output=outcome["output"],
+                error=outcome["error"],
+                channels=notify_channels,
+            )
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             logger.error("Failed to send notifications for %s: %s", job_name, exc)
