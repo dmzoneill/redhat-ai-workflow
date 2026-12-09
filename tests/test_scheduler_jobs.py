@@ -189,18 +189,20 @@ class TestJobExecution:
     async def test_execute_job_direct_success(self):
         """Execute job direct success."""
         with managers(enabled=True, config={"schedules": {"enabled": True, "execution_mode": "direct"}}):
-
             sched = CronScheduler()
             run_skill = AsyncMock(return_value="done")
             set_private(sched, "_run_skill", run_skill)
             sched.execution_log = MagicMock(spec=JobExecutionLog)
 
-            with patch(
-                "tool_modules.aa_workflow.src.scheduler.notify_cron_job_started",
-                create=True,
-            ), patch(
-                "tool_modules.aa_workflow.src.scheduler.notify_cron_job_completed",
-                create=True,
+            with (
+                patch(
+                    "tool_modules.aa_workflow.src.scheduler.notify_cron_job_started",
+                    create=True,
+                ),
+                patch(
+                    "tool_modules.aa_workflow.src.scheduler.notify_cron_job_completed",
+                    create=True,
+                ),
             ):
                 await private(sched, "_execute_job")("j1", "s1", {}, [])
 
@@ -211,7 +213,6 @@ class TestJobExecution:
     async def test_execute_job_direct_failure_no_retry(self):
         """Execute job direct failure no retry."""
         with managers(enabled=True, config={"schedules": {"enabled": True, "execution_mode": "direct"}}):
-
             sched = CronScheduler()
             set_private(sched, "_run_skill", AsyncMock(side_effect=RuntimeError("broken")))
             sched.execution_log = MagicMock(spec=JobExecutionLog)
@@ -227,7 +228,6 @@ class TestJobExecution:
     async def test_execute_job_with_notifications(self):
         """Execute job with notifications."""
         with managers(enabled=True, config={"schedules": {"enabled": True, "execution_mode": "direct"}}):
-
             callback = AsyncMock()
             sched = CronScheduler(notification_callback=callback)
             run_skill = AsyncMock(return_value="done")
@@ -322,8 +322,9 @@ class TestJobExecution:
     async def test_run_vpn_connect_generic_error(self):
         """Run vpn connect generic error."""
         sched = make_scheduler()
-        with patch("os.path.exists", return_value=True), patch(
-            "asyncio.create_subprocess_exec", side_effect=RuntimeError("fail")
+        with (
+            patch("os.path.exists", return_value=True),
+            patch("asyncio.create_subprocess_exec", side_effect=RuntimeError("fail")),
         ):
             result = await private(sched, "_run_vpn_connect")()
         assert result is False

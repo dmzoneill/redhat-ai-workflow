@@ -347,7 +347,6 @@ class TestReloadConfig:
         with managers(
             config=cron_config([{"name": "new_job", "cron": "0 * * * *", "skill": "s"}]),
         ):
-
             sched = CronScheduler()
             mock_job1 = MagicMock(spec=Job)
             mock_job1.id = "old_job"
@@ -420,7 +419,6 @@ class TestReloadConfig:
     async def test_check_config_disabled(self):
         """Check config disabled."""
         with managers(enabled=False, config={"schedules": {}}):
-
             sched = CronScheduler()
             set_private(sched, "_running", True)
             sched.check_config_changed = MagicMock(return_value=True)
@@ -441,7 +439,6 @@ class TestReloadConfig:
     async def test_check_config_enabled(self):
         """Check config enabled."""
         with managers(enabled=True, job_enabled=True, config={"schedules": {"enabled": True, "jobs": []}}):
-
             sched = CronScheduler()
             sched.check_config_changed = MagicMock(return_value=True)
             sched.config.enabled = False  # was disabled
