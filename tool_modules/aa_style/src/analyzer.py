@@ -266,17 +266,29 @@ class StyleAnalyzer:
         "wait",
     ]
 
-    # Disjoint emoji, dingbat, and symbol ranges. The overlapping dingbat
-    # spans U+2702–U+27B0 and U+2700–U+27BF are one range. Supplementary blocks
-    # are separate classes so they are not read as overlapping U+FFFD spans.
-    # The legacy U+24C2–U+1F251 span is omitted: it also matched U+FFFD and
-    # non-emoji text.
+    # Disjoint emoji, dingbat, and symbol ranges. Overlapping dingbat spans
+    # are merged into U+2700–U+27BF. The old U+24C2–U+1F251 span is replaced by
+    # the narrow blocks below so U+FFFD and CJK ideographs are not matched.
+    # Supplementary blocks are separate classes so they are not read as
+    # overlapping U+FFFD spans. U+1F170–U+1F251 is split around the flag block.
     EMOJI_PATTERN = re.compile(
         "["
+        "\u24c2"  # circled M
+        "\u25aa-\u25fe"  # geometric shapes
         "\u2600-\u26ff"  # misc symbols
         "\u2700-\u27bf"  # dingbats
+        "\u2934-\u2935"  # arrowheads
+        "\u2b05-\u2b55"  # misc symbols and arrows
+        "\u3030"  # wavy dash
+        "\u303d"  # part alternation mark
+        "\u3297"  # circled ideograph congratulation
+        "\u3299"  # circled ideograph secret
         "]"
+        "|[\U0001f004]"  # mahjong tile
+        "|[\U0001f0cf]"  # playing card joker
+        "|[\U0001f170-\U0001f1df]"  # enclosed alphanumeric, below flags
         "|[\U0001f1e0-\U0001f1ff]"  # flags
+        "|[\U0001f200-\U0001f251]"  # enclosed ideographic, above flags
         "|[\U0001f300-\U0001f5ff]"  # symbols & pictographs
         "|[\U0001f600-\U0001f64f]"  # emoticons
         "|[\U0001f680-\U0001f6ff]"  # transport & map

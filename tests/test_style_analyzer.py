@@ -1,6 +1,7 @@
 """Tests for emoji detection in the style analyzer."""
 
 import importlib.util
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -14,13 +15,52 @@ StyleAnalyzer = _analyzer.StyleAnalyzer
 
 # Inclusive edges of each range in StyleAnalyzer.EMOJI_PATTERN.
 EMOJI_RANGES = (
+    (0x24C2, 0x24C2),  # circled M
+    (0x25AA, 0x25FE),  # geometric shapes
     (0x2600, 0x26FF),  # misc symbols
     (0x2700, 0x27BF),  # dingbats
+    (0x2934, 0x2935),  # arrowheads
+    (0x2B05, 0x2B55),  # misc symbols and arrows
+    (0x3030, 0x3030),  # wavy dash
+    (0x303D, 0x303D),  # part alternation mark
+    (0x3297, 0x3297),  # circled ideograph congratulation
+    (0x3299, 0x3299),  # circled ideograph secret
+    (0x1F004, 0x1F004),  # mahjong tile
+    (0x1F0CF, 0x1F0CF),  # playing card joker
+    (0x1F170, 0x1F1DF),  # enclosed alphanumeric, below flags
     (0x1F1E0, 0x1F1FF),  # flags
+    (0x1F200, 0x1F251),  # enclosed ideographic, above flags
     (0x1F300, 0x1F5FF),  # symbols & pictographs
     (0x1F600, 0x1F64F),  # emoticons
     (0x1F680, 0x1F6FF),  # transport & map
     (0x1F900, 0x1FAFF),  # supplemental symbols, chess, extended-A
+)
+
+# Code points restored from the old U+24C2–U+1F251 span, without its extras.
+RESTORED_CODEPOINTS = (
+    0x24C2,
+    0x25AA,
+    0x25AB,
+    0x25B6,
+    0x25C0,
+    0x25FB,
+    0x25FE,
+    0x2934,
+    0x2935,
+    0x2B05,
+    0x2B07,
+    0x2B1B,
+    0x2B1C,
+    0x2B50,
+    0x2B55,
+    0x3030,
+    0x303D,
+    0x3297,
+    0x3299,
+    0x1F004,
+    0x1F0CF,
+    0x1F170,
+    0x1F251,
 )
 
 
@@ -75,15 +115,26 @@ class TestEmojiPattern:
         if end < 0x10FFFF and _outside_ranges(end + 1):
             assert pattern.findall(chr(end + 1)) == []
 
+    def test_ranges_are_disjoint(self):
+        """No range overlaps another, including the split enclosed-ideograph block."""
+        spans = sorted(EMOJI_RANGES)
+        for previous, current in pairwise(spans):
+            assert previous[1] < current[0]
+
     def test_merged_dingbat_overlap_still_matches(self):
         """U+2702 and U+27B0 stay matched after the overlapping spans were merged."""
         found = StyleAnalyzer.EMOJI_PATTERN.findall("\u2702\u27b0")
         assert found == ["\u2702", "\u27b0"]
 
-    def test_accidental_characters_do_not_match(self):
-        """U+FFFD and other text swallowed by the old span are not emoji."""
-        accidental = "\ufffd\u200d\u4e00\u24c2"
-        assert StyleAnalyzer.EMOJI_PATTERN.findall(accidental) == []
+    @pytest.mark.parametrize("code_point", RESTORED_CODEPOINTS)
+    def test_restored_codepoints_match(self, code_point):
+        """Emoji recovered from the old wide span match as single characters."""
+        char = chr(code_point)
+        assert StyleAnalyzer.EMOJI_PATTERN.findall(char) == [char]
+
+    def test_cjk_and_replacement_do_not_match(self):
+        """CJK ideographs and U+FFFD are not pulled in by the narrow ranges."""
+        assert StyleAnalyzer.EMOJI_PATTERN.findall("中\ufffd\u4e00") == []
 
 
 class TestAnalyzeEmoji:
@@ -119,9 +170,22 @@ class TestAnalyzeEmoji:
 
     def test_range_edges_are_counted(self):
         """Each range endpoint is reported by emoji analysis."""
-        edges = "".join(chr(code) for bounds in EMOJI_RANGES for code in bounds)
-        profile = StyleAnalyzer().analyze_texts([edges])
+        edges = []
+        for start, end in EMOJI_RANGES:
+            edges.append(chr(start))
+            if end != start:
+                edges.append(chr(end))
+        profile = StyleAnalyzer().analyze_texts(["".join(edges)])
 
-        assert profile["emoji"]["total_emoji_count"] == len(EMOJI_RANGES) * 2
-        assert profile["emoji"]["unique_emojis"] == len(EMOJI_RANGES) * 2
+        assert profile["emoji"]["total_emoji_count"] == len(edges)
+        assert profile["emoji"]["unique_emojis"] == len(edges)
         assert set(profile["emoji"]["favorites"]).issubset(set(edges))
+
+    def test_restored_emoji_counted_without_cjk_or_replacement(self):
+        """Restored emoji count, and CJK plus U+FFFD do not."""
+        profile = StyleAnalyzer().analyze_texts(["nice ⭐🀄", "中\ufffd"])
+
+        emoji = profile["emoji"]
+        assert emoji["total_emoji_count"] == 2
+        assert emoji["unique_emojis"] == 2
+        assert set(emoji["favorites"]) == {"⭐", "🀄"}
