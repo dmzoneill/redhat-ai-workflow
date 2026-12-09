@@ -16,7 +16,6 @@ import functools
 import importlib
 import logging
 import sqlite3
-import subprocess
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -39,7 +38,6 @@ MIXIN_ERRORS: tuple[type[Exception], ...] = (
     ValueError,
     asyncio.TimeoutError,
     sqlite3.Error,
-    subprocess.SubprocessError,
 )
 
 
