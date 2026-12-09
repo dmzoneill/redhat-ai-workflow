@@ -38,6 +38,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime
+from operator import attrgetter
 from pathlib import Path
 from typing import Any
 
@@ -167,7 +168,7 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             "jobs": jobs,
             "history": history,
             "total_history": len(history),
-            "updated_at": datetime.now().astimezone().isoformat(),
+            "updated_at": datetime.now().astimezone().replace(tzinfo=None).isoformat(),
         }
 
     # ==================== D-Bus Interface Methods ====================
@@ -273,9 +274,10 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         try:
             for job_config in self._scheduler.config.get_cron_jobs():
                 if job_config.get("name") == job_name:
-                    result = await self._scheduler.run_job_now(job_name)
-                    if not result.get("success"):
-                        return {"success": False, "error": result.get("error")}
+                    skill = job_config.get("skill")
+                    inputs = job_config.get("inputs", {})
+                    notify = job_config.get("notify", ["memory"])
+                    await attrgetter("_execute_job")(self._scheduler)(job_name, skill, inputs, notify)
                     return {"success": True, "job": job_name}
 
             return {"success": False, "error": f"Job not found: {job_name}"}

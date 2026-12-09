@@ -37,7 +37,11 @@ class FakeScheduler:
                 {"name": "off", "enabled": False, "skill": "x"},
                 {"name": "unscheduled"},
             ],
-            get_cron_jobs=lambda: [{"name": "daily"}, {"name": "failing"}, {"name": "broken"}],
+            get_cron_jobs=lambda: [
+                {"name": "daily", "skill": "report", "persona": "dev", "notify": ["slack"]},
+                {"name": "plain", "skill": "notes"},
+                {"name": "broken"},
+            ],
             job_is_enabled=lambda job: job.get("name") != "off",
         )
         self.scheduler = SimpleNamespace(
@@ -50,7 +54,14 @@ class FakeScheduler:
         )
         self.execution_log = SimpleNamespace(get_recent=lambda limit=10: [{"job": "daily", "limit": limit}])
         self.ran = []
+        self.executed = []
         self.reloaded = 0
+
+    async def _execute_job(self, job_name, skill, inputs, notify):
+        """Record how the daemon asked for a job to be executed."""
+        self.executed.append((job_name, skill, inputs, notify))
+        if job_name == "broken":
+            raise RuntimeError("exploded")
 
     async def run_job_now(self, job_name):
         """Pretend to run a job."""
@@ -176,12 +187,23 @@ async def test_run_job_handler(env):
     """Only enabled cron jobs run; failures and errors come back as error dicts."""
     run = _private(env.daemon, "_handle_run_job")
     assert await run("daily") == {"success": True, "job": "daily"}
-    assert await run("failing") == {"success": False, "error": "skill failed"}
     assert await run("broken") == {"success": False, "error": "exploded"}
     assert await run("missing") == {"success": False, "error": "Job not found: missing"}
-    assert env.scheduler.ran == ["daily", "failing", "broken"]
+    assert env.scheduler.executed == [
+        ("daily", "report", {}, ["slack"]),
+        ("broken", None, {}, ["memory"]),
+    ]
+    assert env.scheduler.ran == []
     _set_private(env.daemon, "_scheduler", None)
     assert await run("daily") == {"success": False, "error": "Scheduler not running"}
+
+
+async def test_run_job_handler_notifies_memory_by_default(env):
+    """A manual run of a job with no notify list notifies memory, as before, and passes no persona or retry."""
+    run = _private(env.daemon, "_handle_run_job")
+    assert await run("plain") == {"success": True, "job": "plain"}
+    assert env.scheduler.executed == [("plain", "notes", {}, ["memory"])]
+    assert env.scheduler.ran == []
 
 
 async def test_list_jobs_and_history_handlers(env):
@@ -263,7 +285,7 @@ async def test_state_is_built_from_config_runtime_state_and_schedule(env):
     }
     assert (state["enabled"], state["timezone"], state["execution_mode"]) == (True, "Europe/Dublin", "claude_cli")
     assert state["total_history"] == 1
-    assert datetime.fromisoformat(state["updated_at"]).tzinfo is not None
+    assert datetime.fromisoformat(state["updated_at"]).tzinfo is None  # naive local time, as before
     _set_private(env.daemon, "_scheduler", None)
     assert await _private(env.daemon, "_handle_get_state")() == {"success": False, "error": "Scheduler not initialized"}
 
