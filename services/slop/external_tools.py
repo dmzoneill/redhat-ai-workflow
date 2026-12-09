@@ -36,27 +36,17 @@ import logging
 import re
 import shutil
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
+
+from services.base.availability import RUNTIME_ERRORS, AvailabilityChecker, probe_command, utcnow
 
 logger = logging.getLogger(__name__)
 
 # Failures running a tool or reading its output can raise. They are logged and turned into "no findings"
 # so one bad tool doesn't stop the others; programming errors outside this set are not swallowed.
-TOOL_ERRORS: tuple[type[Exception], ...] = (
-    OSError,
-    RuntimeError,
-    ValueError,
-    LookupError,
-    TypeError,
-    AttributeError,
-)
-
-
-def _utcnow() -> datetime:
-    """Return the current time as a timezone-aware UTC datetime."""
-    return datetime.now(tz=timezone.utc)
+TOOL_ERRORS = RUNTIME_ERRORS
 
 
 @dataclass
@@ -78,7 +68,7 @@ class Finding(_FindingLocation):
     suggestion: str = ""
     tool: str = ""
     raw_output: dict = field(default_factory=dict)
-    detected_at: datetime = field(default_factory=_utcnow)
+    detected_at: datetime = field(default_factory=utcnow)
 
     def to_dict(self) -> dict:
         """Convert to dictionary for storage."""
@@ -96,7 +86,7 @@ class Finding(_FindingLocation):
         }
 
 
-class ExternalTools:
+class ExternalTools(AvailabilityChecker):
     """Wrapper for external code analysis tools."""
 
     # Tool configurations
@@ -193,9 +183,7 @@ class ExternalTools:
 
     def __init__(self):
         """Initialize the external tools wrapper."""
-        self._availability_cache: dict[str, bool] = {}
-        self._cache_time: datetime | None = None
-        self._cache_ttl_seconds = 300  # 5 minutes
+        super().__init__()
         self._finding_counter = 0
         # Get venv bin path for tools installed in the virtual environment
         self._venv_bin = Path(__file__).parent.parent.parent / ".venv" / "bin"
@@ -220,59 +208,17 @@ class ExternalTools:
             check_cmd[0] = str(venv_path)
         return check_cmd
 
-    async def _check_tool(self, name: str) -> tuple[str, bool]:
+    def names_to_check(self) -> list[str]:
+        """Return the names of the tools whose availability is checked."""
+        return list(self.TOOLS)
+
+    async def check_one(self, name: str) -> tuple[str, bool]:
         """Check whether one tool is installed and answers its version check."""
         check_cmd = self._resolve_check_command(name)
         if check_cmd is None:
             return name, False
 
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *check_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            await asyncio.wait_for(proc.communicate(), timeout=15)
-
-            available = proc.returncode == 0
-            if available:
-                logger.debug("%s: available", name)
-            else:
-                logger.debug("%s: check failed (exit code %s)", name, proc.returncode)
-            return name, available
-
-        except asyncio.TimeoutError:
-            logger.debug("%s: check timed out", name)
-            return name, False
-        except TOOL_ERRORS as e:
-            logger.debug("%s: check error - %s", name, e)
-            return name, False
-
-    async def check_availability(self, force_refresh: bool = False) -> dict[str, bool]:
-        """
-        Check which tools are installed and available.
-
-        Args:
-            force_refresh: Force refresh of cached availability
-
-        Returns:
-            Dict mapping tool name to availability status
-        """
-        # Check cache
-        if not force_refresh and self._cache_time:
-            age = (_utcnow() - self._cache_time).total_seconds()
-            if age < self._cache_ttl_seconds:
-                return self._availability_cache.copy()
-
-        # Run checks in parallel
-        check_results = await asyncio.gather(*(self._check_tool(name) for name in self.TOOLS))
-        results = dict(check_results)
-
-        # Update cache
-        self._availability_cache = results
-        self._cache_time = _utcnow()
-
-        return results
+        return await probe_command(name, check_cmd, timeout=15)
 
     def get_tools_for_file(self, file_path: str) -> list[str]:
         """

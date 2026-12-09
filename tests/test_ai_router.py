@@ -16,6 +16,7 @@ from services.base.ai_router import (
     LLMUnavailableError,
     get_ai_router,
 )
+from services.base.availability import utcnow
 
 
 def _private(obj, name):
@@ -75,7 +76,7 @@ def _router_with(**availability):
     """A router whose availability cache is pre-filled, so analyze() doesn't probe the CLIs."""
     router = AIModelRouter()
     _set_private(router, "_availability_cache", dict(availability))
-    _set_private(router, "_cache_time", ai_router.datetime.now(tz=ai_router.timezone.utc))
+    _set_private(router, "_cache_time", utcnow())
     return router
 
 

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from services.base.availability import utcnow
 from services.slop import external_tools
 from services.slop.external_tools import ExternalTools, Finding
 
@@ -69,7 +70,7 @@ def _tools(*available):
     """Tools with the availability cache pre-filled, so run_tool doesn't probe the programs."""
     tools = ExternalTools()
     _set_private(tools, "_availability_cache", {name: True for name in available})
-    _set_private(tools, "_cache_time", external_tools.datetime.now(tz=external_tools.timezone.utc))
+    _set_private(tools, "_cache_time", utcnow())
     return tools
 
 

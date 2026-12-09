@@ -33,27 +33,17 @@ import os
 import shutil
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, ClassVar
+
+from services.base.availability import RUNTIME_ERRORS, AvailabilityChecker, probe_command, utcnow
 
 logger = logging.getLogger(__name__)
 
 
 # Failures a backend call or its response can raise. They are turned into a failed LLMResponse so one bad
 # backend doesn't stop the caller; programming errors outside this set are not swallowed.
-ANALYSIS_ERRORS: tuple[type[Exception], ...] = (
-    OSError,
-    RuntimeError,
-    ValueError,
-    LookupError,
-    TypeError,
-    AttributeError,
-)
-
-
-def _utcnow() -> datetime:
-    """Return the current time as a timezone-aware UTC datetime."""
-    return datetime.now(tz=timezone.utc)
+ANALYSIS_ERRORS = RUNTIME_ERRORS
 
 
 class LLMUnavailableError(Exception):
@@ -81,7 +71,7 @@ class LLMResponse(_LLMResponseCore):
     latency_ms: int = 0
     success: bool = True
     error: str | None = None
-    timestamp: datetime = field(default_factory=_utcnow)
+    timestamp: datetime = field(default_factory=utcnow)
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -128,7 +118,7 @@ If no issues found, return: {"findings": [], "done": true}
 """
 
 
-class AIModelRouter:
+class AIModelRouter(AvailabilityChecker):
     """
     Route AI requests to LLM backends.
 
@@ -174,12 +164,14 @@ class AIModelRouter:
         Args:
             preferred_backend: Preferred backend name (will try this first)
         """
+        super().__init__()
         self.preferred_backend = preferred_backend
-        self._availability_cache: dict[str, bool] = {}
-        self._cache_time: datetime | None = None
-        self._cache_ttl_seconds = 300  # 5 minutes
 
-    async def _check_backend(self, name: str) -> tuple[str, bool]:
+    def names_to_check(self) -> list[str]:
+        """Return the names of the backends whose availability is checked."""
+        return list(self.BACKENDS)
+
+    async def check_one(self, name: str) -> tuple[str, bool]:
         """Check whether one backend's CLI exists and answers its version check."""
         check_cmd = self.BACKENDS[name]["check_cmd"]
 
@@ -188,53 +180,7 @@ class AIModelRouter:
             logger.debug("%s: command not found", name)
             return name, False
 
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *check_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            await asyncio.wait_for(proc.communicate(), timeout=10)
-
-            available = proc.returncode == 0
-            if available:
-                logger.debug("%s: available", name)
-            else:
-                logger.debug("%s: check failed (exit code %s)", name, proc.returncode)
-            return name, available
-
-        except asyncio.TimeoutError:
-            logger.debug("%s: check timed out", name)
-            return name, False
-        except ANALYSIS_ERRORS as e:
-            logger.debug("%s: check error - %s", name, e)
-            return name, False
-
-    async def check_availability(self, force_refresh: bool = False) -> dict[str, bool]:
-        """
-        Check which LLM backends are available.
-
-        Args:
-            force_refresh: Force refresh of cached availability
-
-        Returns:
-            Dict mapping backend name to availability status
-        """
-        # Check cache
-        if not force_refresh and self._cache_time:
-            age = (_utcnow() - self._cache_time).total_seconds()
-            if age < self._cache_ttl_seconds:
-                return self._availability_cache.copy()
-
-        # Run the checks in parallel
-        check_results = await asyncio.gather(*(self._check_backend(name) for name in self.BACKENDS))
-        results = dict(check_results)
-
-        # Update cache
-        self._availability_cache = results
-        self._cache_time = _utcnow()
-
-        return results
+        return await probe_command(name, check_cmd, timeout=10)
 
     async def get_best_backend(self) -> str:
         """
