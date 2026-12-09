@@ -1,6 +1,7 @@
 """Tests for the Slack background cache sync (tool_modules/aa_slack/src/background_sync.py)."""
 
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 
 import httpx
@@ -14,6 +15,7 @@ from tool_modules.aa_slack.src.background_sync import (
     get_background_sync,
     set_background_sync,
 )
+from tool_modules.common.errors import COMMON_ERRORS
 
 
 def _private(obj, name):
@@ -434,3 +436,8 @@ def test_singleton_accessors(sync):
     assert get_background_sync() is sync
     set_background_sync(None)
     assert get_background_sync() is None
+
+
+def test_sync_errors_add_http_database_and_timeout_failures_to_the_common_ones():
+    """The sync recovers from the common failures plus HTTP, SQLite and timeout errors."""
+    assert set(bs.SYNC_ERRORS) == {*COMMON_ERRORS, httpx.HTTPError, sqlite3.Error, asyncio.TimeoutError}

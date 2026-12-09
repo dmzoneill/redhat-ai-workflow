@@ -9,6 +9,7 @@ import pytest
 
 from services.cron import daemon as cron
 from services.cron.daemon import CronDaemon
+from tool_modules.common.errors import COMMON_ERRORS
 
 
 def _private(obj, name):
@@ -485,3 +486,9 @@ def test_main_handles_list_jobs_before_the_daemon(monkeypatch):
     monkeypatch.setattr(cron.sys, "argv", ["cron"])
     cron.main()
     assert calls == ["list", "daemon"]
+
+
+def test_cron_errors_are_the_common_errors():
+    """The cron daemon recovers from exactly the common I/O, data and runtime failures."""
+    assert cron.CRON_ERRORS == COMMON_ERRORS
+    assert set(COMMON_ERRORS) == {OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError}

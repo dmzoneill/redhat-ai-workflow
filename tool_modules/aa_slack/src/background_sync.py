@@ -35,6 +35,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from tool_modules.common.errors import COMMON_ERRORS
+
 from .persistence import CachedChannel, CachedUser
 
 if TYPE_CHECKING:
@@ -49,12 +51,7 @@ PHOTO_CACHE_DIR = Path.home() / ".cache" / "aa-workflow" / "photos"
 # Failures one sync step can raise (Slack/photo HTTP calls, the state database, malformed API data). The sync
 # logs them, counts them in the stats and carries on; programming errors outside this set are not swallowed.
 SYNC_ERRORS: tuple[type[Exception], ...] = (
-    OSError,
-    RuntimeError,
-    ValueError,
-    LookupError,
-    TypeError,
-    AttributeError,
+    *COMMON_ERRORS,
     httpx.HTTPError,
     sqlite3.Error,
     asyncio.TimeoutError,

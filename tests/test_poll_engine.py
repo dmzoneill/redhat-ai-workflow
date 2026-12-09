@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import FastMCPError, ToolError
 
 from tool_modules.aa_workflow.src import poll_engine as poll_module
 from tool_modules.aa_workflow.src.poll_engine import (
@@ -16,6 +16,7 @@ from tool_modules.aa_workflow.src.poll_engine import (
     init_poll_engine,
     parse_duration,
 )
+from tool_modules.common.errors import COMMON_ERRORS
 
 
 def _private(obj, name):
@@ -841,3 +842,8 @@ class TestGlobalFunctions:
         _private(poll_module, "_REGISTRY").engine = None
         assert get_poll_engine() is None
         _private(poll_module, "_REGISTRY").engine = original
+
+
+def test_poll_errors_add_fastmcp_errors_to_the_common_ones():
+    """Polling recovers from the common failures plus fastmcp's tool errors."""
+    assert set(poll_module.POLL_ERRORS) == {*COMMON_ERRORS, FastMCPError}
