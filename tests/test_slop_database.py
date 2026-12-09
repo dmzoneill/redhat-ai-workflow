@@ -1,5 +1,6 @@
 """Tests for the slop findings database (services/slop/database.py)."""
 
+import json
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -9,7 +10,7 @@ from unittest import mock
 import pytest
 
 from services.slop import database as slop_database
-from services.slop.database import SlopDatabase
+from services.slop.database import LoopRunRecord, ScanRecord, SlopDatabase
 
 
 def _private(obj, name):
@@ -164,29 +165,35 @@ async def test_get_stats_counts_by_dimension(db):
     assert stats["by_status"] == {"open": 3}
 
 
-async def test_history_methods_take_positional_and_keyword_arguments(db):
-    """The history writers keep their original signatures; bad arguments still raise TypeError."""
+async def test_history_methods_take_one_typed_record(db):
+    """The history writers take a single record and write the same rows as before."""
     started = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
-    first = await db.add_scan_history("full", ["leaky", "dead"], 10, 3, 1500, started)
+    first = await db.add_scan_history(ScanRecord("full", ["leaky", "dead"], 10, 3, 1500, started))
     second = await db.add_scan_history(
-        scan_type="quick", loops_run=[], files_scanned=1, findings_count=0, duration_ms=5, started_at=started
+        ScanRecord(
+            scan_type="quick", loops_run=[], files_scanned=1, findings_count=0, duration_ms=5, started_at=started
+        )
     )
     assert (first, second) == (1, 2)
-    scans = await db.get_recent_scans(limit=1)
-    assert len(scans) == 1
-    assert scans[0]["started_at"] == started.isoformat()
-    assert await db.add_loop_history("leaky", "completed", 3, 7, 900) == 1
-    assert await db.add_loop_history("dead", "failed", 1, 0, 10, error="boom") == 2
+    scans = await db.get_recent_scans(limit=2)
+    assert len(scans) == 2
+    full = next(scan for scan in scans if scan["scan_type"] == "full")
+    assert full["started_at"] == started.isoformat()
+    assert json.loads(full["loops_run"]) == ["leaky", "dead"]
+    assert (full["files_scanned"], full["findings_count"], full["duration_ms"]) == (10, 3, 1500)
+
+    assert await db.add_loop_history(LoopRunRecord("leaky", "completed", 3, 7, 900)) == 1
+    assert await db.add_loop_history(LoopRunRecord("dead", "failed", 1, 0, 10, error="boom")) == 2
     assert await db.add_loop_history(
-        loop_name="leaky", status="completed", iterations=1, findings_count=1, duration_ms=1
+        LoopRunRecord(loop_name="leaky", status="completed", iterations=1, findings_count=1, duration_ms=1)
     )
     assert len(await db.get_loop_history()) == 3
     assert {r["loop_name"] for r in await db.get_loop_history(loop_name="dead")} == {"dead"}
-    assert (await db.get_loop_history(loop_name="dead"))[0]["error"] == "boom"
-    with pytest.raises(TypeError):
-        await db.add_loop_history("only-one")
-    with pytest.raises(TypeError):
-        await db.add_scan_history("full", bogus=1)
+    dead = (await db.get_loop_history(loop_name="dead"))[0]
+    assert (dead["status"], dead["iterations"], dead["findings_count"], dead["duration_ms"]) == ("failed", 1, 0, 10)
+    assert dead["error"] == "boom"
+    ok = (await db.get_loop_history(loop_name="leaky"))[-1]
+    assert ok["error"] is None
 
 
 async def test_clear_old_findings_and_vacuum(db):

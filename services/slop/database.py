@@ -455,13 +455,8 @@ class SlopDatabase:
 
         return stats
 
-    async def add_scan_history(self, *args: Any, **kwargs: Any) -> int:
-        """Record a scan in history.
-
-        Takes the fields of ``ScanRecord`` (scan_type, loops_run, files_scanned,
-        findings_count, duration_ms, started_at), positionally or by keyword.
-        """
-        record = ScanRecord(*args, **kwargs)
+    async def add_scan_history(self, record: ScanRecord) -> int:
+        """Record a scan in history."""
         db = await self._connection()
 
         cursor = await db.execute(
@@ -482,13 +477,8 @@ class SlopDatabase:
         await db.commit()
         return cursor.lastrowid
 
-    async def add_loop_history(self, *args: Any, **kwargs: Any) -> int:
-        """Record a loop run in history.
-
-        Takes the fields of ``LoopRunRecord`` (loop_name, status, iterations,
-        findings_count, duration_ms, error=None), positionally or by keyword.
-        """
-        record = LoopRunRecord(*args, **kwargs)
+    async def add_loop_history(self, record: LoopRunRecord) -> int:
+        """Record a loop run in history."""
         db = await self._connection()
 
         cursor = await db.execute(
