@@ -1,6 +1,7 @@
 """Tests for the Slop Bot daemon (services/slop/daemon.py)."""
 
 import asyncio
+import inspect
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from unittest import mock
 
 import pytest
 
-from services.slop.daemon import SlopDaemon
+from services.slop.daemon import SlopDaemon, SlopOptionsDict
 
 
 def _private(obj, name):
@@ -55,9 +56,16 @@ def test_constructor_keeps_keyword_options():
         SlopDaemon(bogus=True)
 
 
-def test_constructor_accepts_the_original_positional_order():
-    """verbose, enable_dbus, max_parallel, codebase_path, db_path, preferred_backend still work positionally."""
-    d = SlopDaemon(True, False, 7, "/code", "/db", "gemini")
+def test_constructor_takes_the_analysis_settings_by_keyword():
+    """max_parallel, codebase_path, db_path and preferred_backend are keyword-only; positional extras are rejected."""
+    d = SlopDaemon(
+        verbose=True,
+        enable_dbus=False,
+        max_parallel=7,
+        codebase_path="/code",
+        db_path="/db",
+        preferred_backend="gemini",
+    )
     options = _private(d, "_options")
     assert (options.max_parallel, options.codebase_path, options.db_path, options.preferred_backend) == (
         7,
@@ -66,10 +74,15 @@ def test_constructor_accepts_the_original_positional_order():
         "gemini",
     )
     assert d.verbose is True
+    parameters = inspect.signature(SlopDaemon).parameters
+    assert [name for name, p in parameters.items() if p.kind is p.VAR_KEYWORD] == ["options"]
+    assert list(SlopOptionsDict.__annotations__) == ["max_parallel", "codebase_path", "db_path", "preferred_backend"]
+    assert [name for name, p in parameters.items() if p.kind is p.POSITIONAL_OR_KEYWORD] == [
+        "verbose",
+        "enable_dbus",
+    ]
     with pytest.raises(TypeError):
-        SlopDaemon(False, False, 3, "/code", "/db", "claude", "extra")
-    with pytest.raises(TypeError):
-        SlopDaemon(False, False, 3, max_parallel=4)
+        SlopDaemon(verbose=False, enable_dbus=False, max_parallell=4)
 
 
 async def test_stats_and_status_report_scan_progress(daemon):

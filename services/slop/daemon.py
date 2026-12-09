@@ -31,7 +31,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TypedDict, Unpack
 
 from services.base.daemon import BaseDaemon
 from services.base.dbus import DaemonDBusBase
@@ -45,21 +45,18 @@ logger = logging.getLogger(__name__)
 ANALYSIS_ERRORS: tuple[type[Exception], ...] = (*CALLBACK_ERRORS, sqlite3.Error)
 
 
+class SlopOptionsDict(TypedDict, total=False):
+    """The analysis settings of SlopDaemon, passed as keyword arguments after verbose and enable_dbus."""
+
+    max_parallel: int
+    codebase_path: str | None
+    db_path: str | None
+    preferred_backend: str | None
+
+
 @dataclass
-class _DaemonFlags:
-    """The generic daemon flags, first in the constructor's positional order."""
-
-    verbose: bool = False
-    enable_dbus: bool = False
-
-
-@dataclass
-class SlopOptions(_DaemonFlags):
-    """
-    Every SlopDaemon constructor argument, in the constructor's positional order.
-
-    The daemon flags come first, then the settings the daemon passes on to its orchestrator.
-    """
+class SlopOptions:
+    """The analysis settings of a SlopDaemon, with their defaults filled in."""
 
     max_parallel: int = 3
     codebase_path: str | None = None
@@ -98,22 +95,23 @@ class SlopDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
     object_path = "/com/aiworkflow/BotSlop"
     interface_name = "com.aiworkflow.BotSlop"
 
-    def __init__(self, *args: Any, **kwargs: Any):
+    def __init__(self, verbose: bool = False, enable_dbus: bool = False, **options: Unpack[SlopOptionsDict]):
         """
         Initialize the Slop Bot daemon.
 
-        The arguments are those of SlopOptions, positionally or by keyword, in this order:
-        verbose (enable verbose logging), enable_dbus (enable the D-Bus interface),
-        max_parallel (maximum concurrent analysis loops), codebase_path (codebase to
-        analyze), db_path (SQLite database) and preferred_backend (preferred LLM backend).
-        Unknown, extra or duplicated arguments raise TypeError.
+        Args:
+            verbose: Enable verbose logging
+            enable_dbus: Enable the D-Bus interface
+            options: max_parallel (maximum concurrent analysis loops, default 3), codebase_path (codebase to
+                analyze, default the working directory), db_path (SQLite database) and preferred_backend
+                (preferred LLM backend), all keyword-only
         """
-        options = SlopOptions(*args, **kwargs)
-        BaseDaemon.__init__(self, verbose=options.verbose, enable_dbus=options.enable_dbus)
+        settings = SlopOptions(**options)
+        BaseDaemon.__init__(self, verbose=verbose, enable_dbus=enable_dbus)
         DaemonDBusBase.__init__(self)
         SleepWakeAwareDaemon.__init__(self)
 
-        self._options = options
+        self._options = settings
         self._options.codebase_path = self._options.codebase_path or str(Path.cwd())
 
         self._orchestrator: SlopOrchestrator | None = None
