@@ -40,7 +40,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
-from services.base.availability import RUNTIME_ERRORS, AvailabilityChecker, probe_command, utcnow
+from services.base.ai_router import RUNTIME_ERRORS, AvailabilityChecker, probe_command, utcnow
 
 logger = logging.getLogger(__name__)
 

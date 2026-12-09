@@ -15,8 +15,8 @@ from services.base.ai_router import (
     LLMResponse,
     LLMUnavailableError,
     get_ai_router,
+    utcnow,
 )
-from services.base.availability import utcnow
 
 
 def _private(obj, name):

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from services.base.availability import utcnow
+from services.base.ai_router import utcnow
 from services.slop import external_tools
 from services.slop.external_tools import ExternalTools, Finding
 

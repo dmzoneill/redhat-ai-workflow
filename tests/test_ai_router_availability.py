@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from services.base import availability
-from services.base.availability import AvailabilityChecker, probe_command, utcnow
+from services.base import ai_router as availability
+from services.base.ai_router import AvailabilityChecker, probe_command, utcnow
 
 
 def _private(obj, name):
