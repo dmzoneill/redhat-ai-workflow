@@ -121,6 +121,10 @@ async def test_get_findings_filters_orders_and_paginates(db):
     assert [r["file"] for r in await db.get_findings(order_by="file DESC")] == ["c.py", "b.py", "a.py"]
     assert len(await db.get_findings(order_by="file; DROP TABLE findings")) == 3
     assert [r["file"] for r in await db.get_findings(order_by="file ASC", limit=1, offset=1)] == ["b.py"]
+    combined = {"loop": "leaky", "severity": "high", "file_like": "a.", "description_like": "one"}
+    assert [r["file"] for r in await db.get_findings(filters=combined)] == ["a.py"]
+    assert await db.get_findings(filters={"loop": "leaky", "severity": "low"}) == []
+    assert await db.get_findings(filters={"loop": None}) == []
     assert [r["file"] for r in await db.get_by_file("b.py")] == ["b.py"]
     assert len(await db.get_by_loop("leaky")) == 2
     assert [r["file"] for r in await db.get_by_category("dead_code")] == ["b.py"]
