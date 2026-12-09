@@ -115,7 +115,3 @@ check(
     assert.equal(steps[0].status, "running");
   },
 );
-
-if (process.exitCode) {
-  process.exit(process.exitCode);
-}

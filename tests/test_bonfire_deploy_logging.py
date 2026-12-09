@@ -6,9 +6,9 @@ import pytest
 
 from tool_modules.aa_bonfire.src import common, tools_basic, tools_extra
 
-SECRET_KUBECONFIG = "/home/secret/kube/config.e"
-SECRET_DIGEST = "ab" * 32
-SECRET_TEMPLATE = "cd" * 20
+KUBE_PATH = "/tmp/ephemeral/config.e"
+IMAGE_DIGEST = "ab" * 32
+TEMPLATE_SHA = "cd" * 20
 BILLING_COMPONENT = "tower-analytics-billing-clowdapp"
 APP_CFG = {
     "image_base": "quay.io/example/automation-analytics-backend",
@@ -26,7 +26,7 @@ def _logged(caplog: pytest.LogCaptureFixture) -> str:
 def _stub_deploy(monkeypatch: pytest.MonkeyPatch, module: object) -> None:
     """Replace config and bonfire execution with in-memory stand-ins."""
     monkeypatch.setattr(module, "get_app_config", lambda billing=False: dict(APP_CFG))
-    monkeypatch.setattr(module, "get_ephemeral_kubeconfig", lambda: SECRET_KUBECONFIG)
+    monkeypatch.setattr(module, "get_ephemeral_kubeconfig", lambda: KUBE_PATH)
 
     async def _run(*_args, **_kwargs):
         return True, "deployed"
@@ -34,16 +34,16 @@ def _stub_deploy(monkeypatch: pytest.MonkeyPatch, module: object) -> None:
     monkeypatch.setattr(module, "run_bonfire", _run)
 
 
-def _assert_secrets_hidden(logged: str) -> None:
+def _assert_private_values_hidden(logged: str) -> None:
     """Kubeconfig paths and billing component names stay out of logs."""
-    assert SECRET_KUBECONFIG not in logged
+    assert KUBE_PATH not in logged
     assert BILLING_COMPONENT not in logged
 
 
 @pytest.mark.asyncio
 async def test_run_bonfire_does_not_log_arguments_or_kubeconfig(caplog, monkeypatch):
     """The shared bonfire runner does not log argv or the kubeconfig path."""
-    monkeypatch.setattr(common, "get_ephemeral_kubeconfig", lambda: SECRET_KUBECONFIG)
+    monkeypatch.setattr(common, "get_ephemeral_kubeconfig", lambda: KUBE_PATH)
 
     async def _auth(*_args, **_kwargs):
         return True, ""
@@ -56,15 +56,15 @@ async def test_run_bonfire_does_not_log_arguments_or_kubeconfig(caplog, monkeypa
 
     with caplog.at_level(logging.INFO):
         ok, output = await common.run_bonfire(
-            ["deploy", "--set-parameter", f"comp/IMAGE_TAG={SECRET_DIGEST}", SECRET_KUBECONFIG]
+            ["deploy", "--set-parameter", f"comp/IMAGE_TAG={IMAGE_DIGEST}", KUBE_PATH]
         )
 
     assert ok is True
     assert output == "ok"
     logged = _logged(caplog)
     assert "Running bonfire" in logged
-    assert SECRET_DIGEST not in logged
-    assert SECRET_KUBECONFIG not in logged
+    assert IMAGE_DIGEST not in logged
+    assert KUBE_PATH not in logged
     assert "IMAGE_TAG" not in logged
 
 
@@ -81,19 +81,19 @@ async def test_deploy_aa_log_omits_sensitive_command(caplog, monkeypatch):
     with caplog.at_level(logging.INFO):
         result = await tools_basic.bonfire_deploy_aa_impl(
             "ephemeral-ns",
-            SECRET_TEMPLATE,
-            SECRET_DIGEST,
+            TEMPLATE_SHA,
+            IMAGE_DIGEST,
             billing=True,
         )
 
     logged = _logged(caplog)
     assert "Deploying AA namespace=ephemeral-ns" in logged
-    _assert_secrets_hidden(logged)
-    assert SECRET_DIGEST not in logged
-    assert SECRET_TEMPLATE not in logged
+    _assert_private_values_hidden(logged)
+    assert IMAGE_DIGEST not in logged
+    assert TEMPLATE_SHA not in logged
     assert "quay.io" not in logged
     assert "IMAGE_TAG" not in logged
-    assert SECRET_KUBECONFIG in result[0].text
+    assert KUBE_PATH in result[0].text
 
 
 @pytest.mark.asyncio
@@ -106,6 +106,6 @@ async def test_local_deploy_log_omits_sensitive_command(caplog, monkeypatch):
 
     logged = _logged(caplog)
     assert "Local deploy namespace=ephemeral-ns" in logged
-    _assert_secrets_hidden(logged)
+    _assert_private_values_hidden(logged)
     assert "bonfire deploy" not in logged
-    assert SECRET_KUBECONFIG in result[0].text
+    assert KUBE_PATH in result[0].text
