@@ -8,27 +8,11 @@
 import * as vscode from "vscode";
 import WebSocket from "ws";
 import { createLogger } from "./logger";
+import { messageStepIndex, updateStepAt } from "./skillStepUpdate";
 
 const logger = createLogger("SkillWS");
 
 // ==================== Types ====================
-
-/**
- * Upper bound on steps per skill. Step indices/counts come from WebSocket
- * messages, so they are validated to be small non-negative integers. This
- * prevents prototype pollution (e.g. step_index "__proto__") and unbounded
- * array allocation from a malformed or hostile message.
- */
-const MAX_STEPS = 1000;
-
-function toStepIndex(value: unknown): number | undefined {
-  return typeof value === "number" &&
-    Number.isInteger(value) &&
-    value >= 0 &&
-    value < MAX_STEPS
-    ? value
-    : undefined;
-}
 
 export interface SkillState {
   skillId: string;
@@ -300,7 +284,7 @@ export class SkillWebSocketClient {
   }
 
   private createSkillState(data: Record<string, unknown>): SkillState {
-    const totalSteps = toStepIndex(data.total_steps) ?? 0;
+    const totalSteps = messageStepIndex(data.total_steps) ?? 0;
 
     return {
       skillId: data.skill_id as string,
@@ -331,7 +315,7 @@ export class SkillWebSocketClient {
       return;
     }
 
-    const stepIndex = toStepIndex(data.step_index);
+    const stepIndex = messageStepIndex(data.step_index);
     if (stepIndex === undefined) {
       return;
     }
@@ -352,57 +336,60 @@ export class SkillWebSocketClient {
       });
     }
 
-    skill.steps[stepIndex] = {
+    const step = updateStepAt(skill.steps, stepIndex, () => ({
       index: stepIndex,
       name: stepName,
       description,
-      status: "running",
-    };
+      status: "running" as const,
+    }));
+    if (!step) {
+      return;
+    }
 
     this._onSkillUpdate.fire(skill);
-    this._onStepUpdate.fire({ skillId, step: skill.steps[stepIndex] });
+    this._onStepUpdate.fire({ skillId, step });
   }
 
   private handleStepCompleted(data: Record<string, unknown>): void {
-    const skillId = data.skill_id as string;
-    const skill = this.skills.get(skillId);
-    if (!skill) {
-      return;
-    }
-
-    const stepIndex = toStepIndex(data.step_index);
-    if (stepIndex === undefined) {
-      return;
-    }
     const durationMs = data.duration_ms as number;
-
-    if (skill.steps[stepIndex]) {
-      skill.steps[stepIndex].status = "completed";
-      skill.steps[stepIndex].durationMs = durationMs;
-      this._onSkillUpdate.fire(skill);
-      this._onStepUpdate.fire({ skillId, step: skill.steps[stepIndex] });
-    }
+    this.applyStepUpdate(data, (step) => {
+      step.status = "completed";
+      step.durationMs = durationMs;
+    });
   }
 
   private handleStepFailed(data: Record<string, unknown>): void {
+    const error = data.error as string;
+    this.applyStepUpdate(data, (step) => {
+      step.status = "failed";
+      step.error = error;
+    });
+  }
+
+  private applyStepUpdate(
+    data: Record<string, unknown>,
+    update: (step: StepState) => void,
+  ): void {
     const skillId = data.skill_id as string;
     const skill = this.skills.get(skillId);
     if (!skill) {
       return;
     }
 
-    const stepIndex = toStepIndex(data.step_index);
+    const stepIndex = messageStepIndex(data.step_index);
     if (stepIndex === undefined) {
       return;
     }
-    const error = data.error as string;
 
-    if (skill.steps[stepIndex]) {
-      skill.steps[stepIndex].status = "failed";
-      skill.steps[stepIndex].error = error;
-      this._onSkillUpdate.fire(skill);
-      this._onStepUpdate.fire({ skillId, step: skill.steps[stepIndex] });
+    const step = updateStepAt(skill.steps, stepIndex, (current) => {
+      update(current);
+      return current;
+    });
+    if (!step) {
+      return;
     }
+    this._onSkillUpdate.fire(skill);
+    this._onStepUpdate.fire({ skillId, step });
   }
 
   private handleSkillEnded(data: Record<string, unknown>): void {

@@ -173,7 +173,7 @@ async def _bonfire_deploy_aa_from_snapshot_impl(
 
 
 @auto_heal_ephemeral()
-async def _bonfire_deploy_aa_local_impl(
+async def bonfire_deploy_aa_local_impl(
     namespace: str,
     billing: bool = False,
     timeout: int = 900,
@@ -202,8 +202,7 @@ async def _bonfire_deploy_aa_local_impl(
 
     kubeconfig = get_ephemeral_kubeconfig()
     cmd_preview = f"KUBECONFIG={kubeconfig} bonfire {' '.join(args)}"
-    # Log only the bonfire arguments; the kubeconfig path stays out of logs.
-    logger.info("Local deploy: bonfire %s", " ".join(args))
+    logger.info("Local deploy namespace=%s", namespace)
 
     success, output = await run_bonfire(args, timeout=timeout + 120)
 
@@ -669,7 +668,7 @@ def register_tools(server: "FastMCP") -> int:
         Returns:
             Deployment status.
         """
-        return await _bonfire_deploy_aa_local_impl(namespace, billing, timeout)
+        return await bonfire_deploy_aa_local_impl(namespace, billing, timeout)
 
     @auto_heal_ephemeral()
     @registry.tool()

@@ -107,7 +107,9 @@ async def run_bonfire(
 
     cmd = ["bonfire"] + args
 
-    logger.info("Running: %s", " ".join(cmd))
+    # Arguments can carry config-derived values (including billing component
+    # names). Log that a command ran, not the argument list or kubeconfig path.
+    logger.info("Running bonfire")
 
     # Build env with KUBECONFIG
     run_env = {"KUBECONFIG": kubeconfig}
