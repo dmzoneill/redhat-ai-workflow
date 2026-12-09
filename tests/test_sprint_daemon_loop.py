@@ -4,6 +4,7 @@ Everything is exercised through the public ``SprintDaemon()`` constructor and ``
 collaborators (state file, Jira, working hours, shutdown wait) are patched on the class.
 """
 
+import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -136,3 +137,11 @@ async def test_recoverable_error_waits_a_minute_then_continues(make_loop):
     await loop.daemon.run_daemon()
     assert [call.args[0] for call in loop["_wait_with_shutdown"].await_args_list] == [60, 60]
     assert loop["_load_state"].call_count == 2
+
+
+async def test_cancellation_ends_the_loop_as_a_cancellation(make_loop):
+    """A cancelled cycle is not swallowed: run_daemon raises CancelledError so the base daemon shuts down."""
+    loop = make_loop(error=asyncio.CancelledError(), waits=2)
+    with pytest.raises(asyncio.CancelledError):
+        await loop.daemon.run_daemon()
+    loop["_wait_with_shutdown"].assert_not_awaited()

@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING
 
 from fastmcp.exceptions import FastMCPError
 
+from tool_modules.common.errors import COMMON_ERRORS
+
 if TYPE_CHECKING:
     from fastmcp import FastMCP
 
@@ -29,15 +31,7 @@ PROJECT_DIR = Path(__file__).parent.parent.parent.parent
 
 # Failures polling a source, parsing its data or triggering a job can raise (including fastmcp's tool errors).
 # They are logged and the poller carries on; programming errors outside this set are not swallowed.
-POLL_ERRORS: tuple[type[Exception], ...] = (
-    OSError,
-    RuntimeError,
-    ValueError,
-    LookupError,
-    TypeError,
-    AttributeError,
-    FastMCPError,
-)
+POLL_ERRORS: tuple[type[Exception], ...] = (*COMMON_ERRORS, FastMCPError)
 
 # Unit names accepted by parse_duration, by the timedelta argument they set
 _DURATION_UNITS = {
@@ -399,10 +393,7 @@ class PollEngine:
         self._running = False
         if self._task:
             self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(self._task, return_exceptions=True)
         logger.info("Poll engine stopped")
 
     async def _poll_loop(self):

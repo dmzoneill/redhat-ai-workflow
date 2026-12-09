@@ -55,19 +55,13 @@ from tool_modules.aa_workflow.src.scheduler import (
     stop_scheduler,
 )
 from tool_modules.aa_workflow.src.scheduler_config import SchedulerConfig
+from tool_modules.common.errors import COMMON_ERRORS
 
 logger = logging.getLogger(__name__)
 
 # Failures a D-Bus request, a state/config update or a state write can raise. They are reported to the caller
 # (or logged) instead of stopping the daemon; programming errors outside this set are not swallowed.
-CRON_ERRORS: tuple[type[Exception], ...] = (
-    OSError,
-    RuntimeError,
-    ValueError,
-    LookupError,
-    TypeError,
-    AttributeError,
-)
+CRON_ERRORS: tuple[type[Exception], ...] = COMMON_ERRORS
 
 # Name of the scheduler's internal config-watcher job, which is not a user job
 CONFIG_WATCHER_JOB_ID = "_config_watcher"
@@ -517,8 +511,6 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             try:
                 await self._write_state()
                 await asyncio.sleep(30)
-            except asyncio.CancelledError:
-                break
             except CRON_ERRORS as e:
                 logger.error("State writer error: %s", e)
                 await asyncio.sleep(30)
@@ -561,10 +553,7 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         # Stop state writer task
         if self._state_writer_task:
             self._state_writer_task.cancel()
-            try:
-                await self._state_writer_task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(self._state_writer_task, return_exceptions=True)
 
         # Stop sleep monitor
         try:

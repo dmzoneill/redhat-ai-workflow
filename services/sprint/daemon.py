@@ -32,7 +32,6 @@ D-Bus:
     Path: /com/aiworkflow/BotSprint
 """
 
-import asyncio
 import logging
 from datetime import datetime
 
@@ -252,9 +251,6 @@ class SprintDaemon(SprintDBusHandlersMixin, SleepWakeAwareDaemon, DaemonDBusBase
         while not self._shutdown_event.is_set():
             try:
                 wait_seconds = await self._run_cycle()
-            except asyncio.CancelledError:
-                logger.info("Main loop cancelled")
-                break
             except RECOVERABLE_ERRORS:
                 logger.exception("Error in main loop")
                 wait_seconds = 60

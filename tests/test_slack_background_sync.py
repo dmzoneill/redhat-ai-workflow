@@ -1,6 +1,7 @@
 """Tests for the Slack background cache sync (tool_modules/aa_slack/src/background_sync.py)."""
 
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 
 import httpx
@@ -14,6 +15,7 @@ from tool_modules.aa_slack.src.background_sync import (
     get_background_sync,
     set_background_sync,
 )
+from tool_modules.common.errors import COMMON_ERRORS
 
 
 def _private(obj, name):
@@ -371,6 +373,47 @@ async def test_start_stop_and_trigger_sync(sync):
     await sync.stop()
 
 
+async def test_stop_cancels_a_task_that_ignores_the_stop_event(sync, monkeypatch):
+    """When the graceful stop times out the task is cancelled, awaited and dropped."""
+
+    async def timed_out(awaitable, timeout):
+        del awaitable, timeout
+        raise asyncio.TimeoutError
+
+    async def stuck():
+        await asyncio.sleep(60)
+
+    task = asyncio.create_task(stuck())
+    await asyncio.sleep(0)
+    _set_private(sync, "_task", task)
+    monkeypatch.setattr(bs.asyncio, "wait_for", timed_out)
+    await sync.stop()
+    assert task.cancelled()
+    assert _private(sync, "_task") is None
+
+
+async def test_stop_survives_a_task_that_fails_while_being_cancelled(sync, monkeypatch):
+    """A sync task that raises while it is cancelled does not break stop."""
+
+    async def timed_out(awaitable, timeout):
+        del awaitable, timeout
+        raise asyncio.TimeoutError
+
+    async def failing():
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            raise RuntimeError("sync broke") from None
+
+    task = asyncio.create_task(failing())
+    await asyncio.sleep(0)
+    _set_private(sync, "_task", task)
+    monkeypatch.setattr(bs.asyncio, "wait_for", timed_out)
+    await sync.stop()
+    assert isinstance(task.exception(), RuntimeError)
+    assert _private(sync, "_task") is None
+
+
 async def test_trigger_sync_clears_the_requested_tracking(sync):
     """Full, channel and user triggers clear the matching synced-ID sets."""
     sync.stats.is_running = True
@@ -393,3 +436,8 @@ def test_singleton_accessors(sync):
     assert get_background_sync() is sync
     set_background_sync(None)
     assert get_background_sync() is None
+
+
+def test_sync_errors_add_http_database_and_timeout_failures_to_the_common_ones():
+    """The sync recovers from the common failures plus HTTP, SQLite and timeout errors."""
+    assert set(bs.SYNC_ERRORS) == {*COMMON_ERRORS, httpx.HTTPError, sqlite3.Error, asyncio.TimeoutError}
