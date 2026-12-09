@@ -9,10 +9,15 @@ Provides:
 import asyncio
 import hashlib
 import logging
+import operator
 import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
+
+from fastmcp.exceptions import FastMCPError
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -21,6 +26,45 @@ logger = logging.getLogger(__name__)
 
 # Project paths
 PROJECT_DIR = Path(__file__).parent.parent.parent.parent
+
+# Failures polling a source, parsing its data or triggering a job can raise (including fastmcp's tool errors).
+# They are logged and the poller carries on; programming errors outside this set are not swallowed.
+POLL_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    LookupError,
+    TypeError,
+    AttributeError,
+    FastMCPError,
+)
+
+# Unit names accepted by parse_duration, by the timedelta argument they set
+_DURATION_UNITS = {
+    **dict.fromkeys(("s", "sec", "second", "seconds"), "seconds"),
+    **dict.fromkeys(("m", "min", "minute", "minutes"), "minutes"),
+    **dict.fromkeys(("h", "hr", "hour", "hours"), "hours"),
+    **dict.fromkeys(("d", "day", "days"), "days"),
+    **dict.fromkeys(("w", "week", "weeks"), "weeks"),
+}
+
+# Comparison operators a condition accepts (durations only support the first four)
+_COMPARATORS = {
+    ">": operator.gt,
+    ">=": operator.ge,
+    "<": operator.lt,
+    "<=": operator.le,
+    "==": operator.eq,
+    "=": operator.eq,
+    "!=": operator.ne,
+    "<>": operator.ne,
+}
+_DURATION_OPERATORS = (">", ">=", "<", "<=")
+
+
+def _now() -> datetime:
+    """Return the current local time as a timezone-aware datetime."""
+    return datetime.now().astimezone()
 
 
 def parse_duration(duration_str: str) -> timedelta:
@@ -43,18 +87,25 @@ def parse_duration(duration_str: str) -> timedelta:
     value = int(match.group(1))
     unit = match.group(2)
 
-    if unit in ("s", "sec", "second", "seconds"):
-        return timedelta(seconds=value)
-    elif unit in ("m", "min", "minute", "minutes"):
-        return timedelta(minutes=value)
-    elif unit in ("h", "hr", "hour", "hours"):
-        return timedelta(hours=value)
-    elif unit in ("d", "day", "days"):
-        return timedelta(days=value)
-    elif unit in ("w", "week", "weeks"):
-        return timedelta(weeks=value)
-    else:
+    keyword = _DURATION_UNITS.get(unit)
+    if keyword is None:
         raise ValueError(f"Unknown duration unit: {unit}")
+    return timedelta(**{keyword: value})
+
+
+def _item_date(date_value: str | datetime) -> datetime:
+    """Return an item's date as an aware local datetime.
+
+    ISO strings have any UTC offset dropped (their wall-clock time is taken as local time); naive datetimes
+    are taken as local time.
+    """
+    if isinstance(date_value, str):
+        # Handle various ISO formats
+        date_str = date_value.replace("Z", "+00:00")
+        item_date = datetime.fromisoformat(date_str.split("+")[0] if "+" in date_str else date_str)
+    else:
+        item_date = date_value
+    return item_date.astimezone()
 
 
 class PollCondition:
@@ -81,9 +132,7 @@ class PollCondition:
             return
 
         # Parse age condition
-        age_match = re.match(
-            r"age\s*([<>=!]+)\s*(\d+[a-z]+)", self.condition_str, re.IGNORECASE
-        )
+        age_match = re.match(r"age\s*([<>=!]+)\s*(\d+[a-z]+)", self.condition_str, re.IGNORECASE)
         if age_match:
             self.condition_type = "age"
             self.operator = age_match.group(1)
@@ -91,9 +140,7 @@ class PollCondition:
             return
 
         # Parse count condition
-        count_match = re.match(
-            r"count\s*([<>=!]+)\s*(\d+)", self.condition_str, re.IGNORECASE
-        )
+        count_match = re.match(r"count\s*([<>=!]+)\s*(\d+)", self.condition_str, re.IGNORECASE)
         if count_match:
             self.condition_type = "count"
             self.operator = count_match.group(1)
@@ -111,74 +158,47 @@ class PollCondition:
 
         if self.condition_type == "count":
             count = len(items)
-            met = self._compare(count, self.threshold)
+            met = self.compare(count, self.threshold)
             return met, items if met else []
 
         if self.condition_type == "age":
-            now = datetime.now()
-            matching = []
-
-            for item in items:
-                # Try to get created/updated date from item
-                date_str = (
-                    item.get("created_at") or item.get("updated_at") or item.get("date")
-                )
-                if not date_str:
-                    continue
-
-                try:
-                    # Parse ISO date
-                    if isinstance(date_str, str):
-                        # Handle various ISO formats
-                        date_str = date_str.replace("Z", "+00:00")
-                        if "+" in date_str:
-                            item_date = datetime.fromisoformat(date_str.split("+")[0])
-                        else:
-                            item_date = datetime.fromisoformat(date_str)
-                    else:
-                        item_date = date_str
-
-                    age = now - item_date
-
-                    if self.threshold_duration and self._compare_duration(
-                        age, self.threshold_duration
-                    ):
-                        matching.append(item)
-
-                except Exception as e:
-                    logger.debug(f"Failed to parse date {date_str}: {e}")
-
+            matching = self._evaluate_age(items)
             return len(matching) > 0, matching
 
         return False, []
 
-    def _compare(self, value: int, threshold: int) -> bool:
-        """Compare value against threshold using operator."""
-        if self.operator == ">":
-            return value > threshold
-        elif self.operator == ">=":
-            return value >= threshold
-        elif self.operator == "<":
-            return value < threshold
-        elif self.operator == "<=":
-            return value <= threshold
-        elif self.operator in ("==", "="):
-            return value == threshold
-        elif self.operator in ("!=", "<>"):
-            return value != threshold
-        return False
+    def _evaluate_age(self, items: list[dict]) -> list[dict]:
+        """Return the items older (or newer, depending on the operator) than the threshold."""
+        now = _now()
+        matching = []
 
-    def _compare_duration(self, value: timedelta, threshold: timedelta) -> bool:
+        for item in items:
+            # Try to get created/updated date from item
+            date_str = item.get("created_at") or item.get("updated_at") or item.get("date")
+            if not date_str:
+                continue
+
+            try:
+                age = now - _item_date(date_str)
+
+                if self.threshold_duration and self.compare_duration(age, self.threshold_duration):
+                    matching.append(item)
+
+            except POLL_ERRORS as e:
+                logger.debug("Failed to parse date %s: %s", date_str, e)
+
+        return matching
+
+    def compare(self, value: int, threshold: int) -> bool:
+        """Compare value against threshold using operator."""
+        comparator = _COMPARATORS.get(self.operator)
+        return comparator(value, threshold) if comparator else False
+
+    def compare_duration(self, value: timedelta, threshold: timedelta) -> bool:
         """Compare duration against threshold using operator."""
-        if self.operator == ">":
-            return value > threshold
-        elif self.operator == ">=":
-            return value >= threshold
-        elif self.operator == "<":
-            return value < threshold
-        elif self.operator == "<=":
-            return value <= threshold
-        return False
+        if self.operator not in _DURATION_OPERATORS:
+            return False
+        return _COMPARATORS[self.operator](value, threshold)
 
 
 class PollSource:
@@ -206,25 +226,24 @@ class PollSource:
         Returns:
             Tuple of (condition_met, matching_items)
         """
-        self.last_poll = datetime.now()
+        self.last_poll = _now()
 
         try:
             items = await self._fetch_data()
             self.last_result = items
             return self.condition.evaluate(items)
-        except Exception as e:
-            logger.error(f"Poll source {self.name} failed: {e}")
+        except POLL_ERRORS as e:
+            logger.error("Poll source %s failed: %s", self.name, e)
             return False, []
 
     async def _fetch_data(self) -> list[dict]:
         """Fetch data from the source."""
         if self.source_type == "gitlab_mr_list":
             return await self._fetch_gitlab_mrs()
-        elif self.source_type == "jira_search":
+        if self.source_type == "jira_search":
             return await self._fetch_jira_issues()
-        else:
-            logger.warning(f"Unknown poll source type: {self.source_type}")
-            return []
+        logger.warning("Unknown poll source type: %s", self.source_type)
+        return []
 
     async def _fetch_gitlab_mrs(self) -> list[dict]:
         """Fetch GitLab merge requests."""
@@ -238,14 +257,14 @@ class PollSource:
             # Parse the result
             if isinstance(result, list) and result:
                 text = result[0].text if hasattr(result[0], "text") else str(result[0])
-                return self._parse_mr_list(text)
+                return self.parse_mr_list(text)
 
             return []
-        except Exception as e:
-            logger.error(f"Failed to fetch GitLab MRs: {e}")
+        except POLL_ERRORS as e:
+            logger.error("Failed to fetch GitLab MRs: %s", e)
             return []
 
-    def _parse_mr_list(self, text: str) -> list[dict]:
+    def parse_mr_list(self, text: str) -> list[dict]:
         """Parse MR list output into structured data."""
         items = []
 
@@ -285,14 +304,14 @@ class PollSource:
             # Parse the result
             if isinstance(result, list) and result:
                 text = result[0].text if hasattr(result[0], "text") else str(result[0])
-                return self._parse_jira_list(text)
+                return self.parse_jira_list(text)
 
             return []
-        except Exception as e:
-            logger.error(f"Failed to fetch Jira issues: {e}")
+        except POLL_ERRORS as e:
+            logger.error("Failed to fetch Jira issues: %s", e)
             return []
 
-    def _parse_jira_list(self, text: str) -> list[dict]:
+    def parse_jira_list(self, text: str) -> list[dict]:
         """Parse Jira list output into structured data."""
         items = []
 
@@ -311,6 +330,15 @@ class PollSource:
                 )
 
         return items
+
+
+@dataclass
+class DedupState:
+    """Which items already triggered which job, so they aren't triggered again."""
+
+    hashes: dict[str, datetime] = field(default_factory=dict)
+    ttl: timedelta = timedelta(hours=24)  # Don't re-trigger same item for 24h
+    max_entries: int = 1000  # Prevent unbounded memory growth
 
 
 class PollEngine:
@@ -335,9 +363,7 @@ class PollEngine:
         self._task: asyncio.Task | None = None
 
         # Deduplication: track triggered items to avoid re-triggering
-        self._triggered_hashes: dict[str, datetime] = {}
-        self._dedup_ttl = timedelta(hours=24)  # Don't re-trigger same item for 24h
-        self._max_triggered_hashes = 1000  # Prevent unbounded memory growth
+        self._dedup = DedupState()
 
     def configure(self, poll_sources: dict, poll_jobs: list[dict]):
         """Configure poll sources and jobs.
@@ -366,7 +392,7 @@ class PollEngine:
 
         self._running = True
         self._task = asyncio.create_task(self._poll_loop())
-        logger.info(f"Poll engine started with {len(self.jobs)} jobs")
+        logger.info("Poll engine started with %d jobs", len(self.jobs))
 
     async def stop(self):
         """Stop the poll engine."""
@@ -385,7 +411,7 @@ class PollEngine:
         next_poll: dict[str, datetime] = {}
 
         while self._running:
-            now = datetime.now()
+            now = _now()
 
             for job in self.jobs:
                 job_name = job.get("name", "unnamed")
@@ -405,18 +431,18 @@ class PollEngine:
                     interval = parse_duration(interval_str)
                     next_poll[job_name] = now + interval
                 except ValueError as e:
-                    logger.error(f"Invalid poll interval for {job_name}: {e}")
+                    logger.error("Invalid poll interval for %s: %s", job_name, e)
                     next_poll[job_name] = now + timedelta(hours=1)
                     continue
 
                 # Get the source
                 source = self.sources.get(condition_name)
                 if not source:
-                    logger.warning(f"Poll source not found: {condition_name}")
+                    logger.warning("Poll source not found: %s", condition_name)
                     continue
 
                 # Poll the source
-                logger.debug(f"Polling {condition_name} for job {job_name}")
+                logger.debug("Polling %s for job %s", condition_name, job_name)
                 condition_met, items = await source.poll()
 
                 if condition_met:
@@ -424,9 +450,7 @@ class PollEngine:
                     new_items = self._filter_triggered(job_name, items)
 
                     if new_items:
-                        logger.info(
-                            f"Poll condition met for {job_name}: {len(new_items)} new items"
-                        )
+                        logger.info("Poll condition met for %s: %d new items", job_name, len(new_items))
                         await self._trigger_job(job, new_items)
 
             # Sleep before next iteration
@@ -434,29 +458,25 @@ class PollEngine:
 
     def _filter_triggered(self, job_name: str, items: list[dict]) -> list[dict]:
         """Filter out items that have already been triggered recently."""
-        now = datetime.now()
+        now = _now()
         new_items = []
 
         # Clean up old entries
-        self._triggered_hashes = {
-            k: v for k, v in self._triggered_hashes.items() if now - v < self._dedup_ttl
-        }
+        self._dedup.hashes = {k: v for k, v in self._dedup.hashes.items() if now - v < self._dedup.ttl}
 
         # Also enforce max size by removing oldest entries if over limit
-        if len(self._triggered_hashes) > self._max_triggered_hashes:
+        if len(self._dedup.hashes) > self._dedup.max_entries:
             # Sort by timestamp and keep only the newest entries
-            sorted_hashes = sorted(
-                self._triggered_hashes.items(), key=lambda x: x[1], reverse=True
-            )
-            self._triggered_hashes = dict(sorted_hashes[: self._max_triggered_hashes])
+            sorted_hashes = sorted(self._dedup.hashes.items(), key=lambda x: x[1], reverse=True)
+            self._dedup.hashes = dict(sorted_hashes[: self._dedup.max_entries])
 
         for item in items:
             # Create hash of item for deduplication
             item_hash = self._hash_item(job_name, item)
 
-            if item_hash not in self._triggered_hashes:
+            if item_hash not in self._dedup.hashes:
                 new_items.append(item)
-                self._triggered_hashes[item_hash] = now
+                self._dedup.hashes[item_hash] = now
 
         return new_items
 
@@ -489,8 +509,8 @@ class PollEngine:
                 inputs=inputs,
                 notify=notify,
             )
-        except Exception as e:
-            logger.error(f"Failed to trigger job {job_name}: {e}")
+        except POLL_ERRORS as e:
+            logger.error("Failed to trigger job %s: %s", job_name, e)
 
     async def poll_now(self, source_name: str) -> dict:
         """Manually poll a source immediately.
@@ -521,17 +541,24 @@ class PollEngine:
             "running": self._running,
             "sources": list(self.sources.keys()),
             "jobs": len(self.jobs),
-            "triggered_items_cached": len(self._triggered_hashes),
+            "triggered_items_cached": len(self._dedup.hashes),
         }
 
 
+@dataclass
+class _Registry:
+    """Holds the global poll engine instance."""
+
+    engine: PollEngine | None = None
+
+
 # Global poll engine instance
-_poll_engine: PollEngine | None = None
+_REGISTRY = _Registry()
 
 
 def get_poll_engine() -> PollEngine | None:
     """Get the global poll engine instance."""
-    return _poll_engine
+    return _REGISTRY.engine
 
 
 def init_poll_engine(
@@ -539,6 +566,5 @@ def init_poll_engine(
     job_callback: Callable | None = None,
 ) -> PollEngine:
     """Initialize the global poll engine instance."""
-    global _poll_engine
-    _poll_engine = PollEngine(server=server, job_callback=job_callback)
-    return _poll_engine
+    _REGISTRY.engine = PollEngine(server=server, job_callback=job_callback)
+    return _REGISTRY.engine

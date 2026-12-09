@@ -5,7 +5,9 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastmcp.exceptions import ToolError
 
+from tool_modules.aa_workflow.src import poll_engine as poll_module
 from tool_modules.aa_workflow.src.poll_engine import (
     PollCondition,
     PollEngine,
@@ -14,6 +16,22 @@ from tool_modules.aa_workflow.src.poll_engine import (
     init_poll_engine,
     parse_duration,
 )
+
+
+def _private(obj, name):
+    """Read a private attribute by name (tests only)."""
+    return getattr(obj, name)
+
+
+def _dedup(engine):
+    """Return the engine's deduplication state (tests only)."""
+    return _private(engine, "_dedup")
+
+
+def _local_now():
+    """Return the current local time as a timezone-aware datetime."""
+    return datetime.now().astimezone()
+
 
 # ==================== parse_duration ====================
 
@@ -53,6 +71,7 @@ class TestParseDuration:
         ],
     )
     def test_valid_durations(self, input_str, expected):
+        """Valid durations."""
         assert parse_duration(input_str) == expected
 
     @pytest.mark.parametrize(
@@ -65,6 +84,7 @@ class TestParseDuration:
         ids=["invalid_format", "unknown_unit", "empty_string"],
     )
     def test_invalid_durations(self, input_str, match):
+        """Invalid durations."""
         if match:
             with pytest.raises(ValueError, match=match):
                 parse_duration(input_str)
@@ -80,36 +100,43 @@ class TestPollCondition:
     """Tests for PollCondition."""
 
     def test_any_condition_default(self):
+        """Any condition default."""
         cond = PollCondition("")
         assert cond.condition_type == "any"
 
     def test_any_condition_explicit(self):
+        """Any condition explicit."""
         cond = PollCondition("any")
         assert cond.condition_type == "any"
 
     def test_any_condition_case_insensitive(self):
+        """Any condition case insensitive."""
         cond = PollCondition("ANY")
         assert cond.condition_type == "any"
 
     def test_count_condition(self):
+        """Count condition."""
         cond = PollCondition("count > 5")
         assert cond.condition_type == "count"
         assert cond.operator == ">"
         assert cond.threshold == 5
 
     def test_count_condition_gte(self):
+        """Count condition gte."""
         cond = PollCondition("count >= 10")
         assert cond.condition_type == "count"
         assert cond.operator == ">="
         assert cond.threshold == 10
 
     def test_age_condition(self):
+        """Age condition."""
         cond = PollCondition("age > 3d")
         assert cond.condition_type == "age"
         assert cond.operator == ">"
         assert cond.threshold_duration == timedelta(days=3)
 
     def test_age_condition_hours(self):
+        """Age condition hours."""
         cond = PollCondition("age > 2h")
         assert cond.condition_type == "age"
         assert cond.threshold_duration == timedelta(hours=2)
@@ -117,14 +144,16 @@ class TestPollCondition:
     # ---- evaluate ----
 
     def test_evaluate_any_with_items(self):
+        """Evaluate any with items."""
         cond = PollCondition("any")
         met, items = cond.evaluate([{"id": 1}])
         assert met is True
         assert len(items) == 1
 
     def test_evaluate_any_no_items(self):
+        """Evaluate any no items."""
         cond = PollCondition("any")
-        met, items = cond.evaluate([])
+        met, _ = cond.evaluate([])
         assert met is False
 
     @pytest.mark.parametrize(
@@ -153,120 +182,137 @@ class TestPollCondition:
         ],
     )
     def test_evaluate_count_operators(self, condition, items, expected_met):
+        """Evaluate count operators."""
         cond = PollCondition(condition)
         met, _ = cond.evaluate(items)
         assert met is expected_met
 
+
+class TestPollConditionAge:
+    """Tests for PollCondition age conditions and the comparison helpers."""
+
     def test_evaluate_age_gt_met(self):
+        """Evaluate age gt met."""
         cond = PollCondition("age > 1h")
-        old_date = (datetime.now() - timedelta(hours=2)).isoformat()
+        old_date = (_local_now() - timedelta(hours=2)).isoformat()
         met, items = cond.evaluate([{"id": 1, "created_at": old_date}])
         assert met is True
         assert len(items) == 1
 
     def test_evaluate_age_gt_not_met(self):
+        """Evaluate age gt not met."""
         cond = PollCondition("age > 1d")
-        recent_date = datetime.now().isoformat()
+        recent_date = _local_now().isoformat()
         met, items = cond.evaluate([{"id": 1, "created_at": recent_date}])
         assert met is False
         assert len(items) == 0
 
     def test_evaluate_age_lt(self):
+        """Evaluate age lt."""
         cond = PollCondition("age < 1d")
-        recent_date = datetime.now().isoformat()
-        met, items = cond.evaluate([{"id": 1, "created_at": recent_date}])
+        recent_date = _local_now().isoformat()
+        met, _ = cond.evaluate([{"id": 1, "created_at": recent_date}])
         assert met is True
 
     def test_evaluate_age_gte(self):
+        """Evaluate age gte."""
         cond = PollCondition("age >= 1s")
-        old_date = (datetime.now() - timedelta(seconds=5)).isoformat()
-        met, items = cond.evaluate([{"id": 1, "created_at": old_date}])
+        old_date = (_local_now() - timedelta(seconds=5)).isoformat()
+        met, _ = cond.evaluate([{"id": 1, "created_at": old_date}])
         assert met is True
 
     def test_evaluate_age_lte(self):
+        """Evaluate age lte."""
         cond = PollCondition("age <= 1d")
-        recent_date = datetime.now().isoformat()
-        met, items = cond.evaluate([{"id": 1, "created_at": recent_date}])
+        recent_date = _local_now().isoformat()
+        met, _ = cond.evaluate([{"id": 1, "created_at": recent_date}])
         assert met is True
 
     def test_evaluate_age_uses_updated_at(self):
+        """Evaluate age uses updated at."""
         cond = PollCondition("age > 1h")
-        old_date = (datetime.now() - timedelta(hours=2)).isoformat()
-        met, items = cond.evaluate([{"id": 1, "updated_at": old_date}])
+        old_date = (_local_now() - timedelta(hours=2)).isoformat()
+        met, _ = cond.evaluate([{"id": 1, "updated_at": old_date}])
         assert met is True
 
     def test_evaluate_age_uses_date_field(self):
+        """Evaluate age uses date field."""
         cond = PollCondition("age > 1h")
-        old_date = (datetime.now() - timedelta(hours=2)).isoformat()
-        met, items = cond.evaluate([{"id": 1, "date": old_date}])
+        old_date = (_local_now() - timedelta(hours=2)).isoformat()
+        met, _ = cond.evaluate([{"id": 1, "date": old_date}])
         assert met is True
 
     def test_evaluate_age_no_date_field(self):
+        """Evaluate age no date field."""
         cond = PollCondition("age > 1h")
-        met, items = cond.evaluate([{"id": 1}])
+        met, _ = cond.evaluate([{"id": 1}])
         assert met is False
 
     def test_evaluate_age_with_z_suffix(self):
+        """Evaluate age with z suffix."""
         cond = PollCondition("age > 1h")
-        old_date = (datetime.now() - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        met, items = cond.evaluate([{"created_at": old_date}])
+        old_date = (_local_now() - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        met, _ = cond.evaluate([{"created_at": old_date}])
         assert met is True
 
     def test_evaluate_age_with_timezone_offset(self):
+        """Evaluate age with timezone offset."""
         cond = PollCondition("age > 1h")
-        old_date = (datetime.now() - timedelta(hours=2)).strftime(
-            "%Y-%m-%dT%H:%M:%S+00:00"
-        )
-        met, items = cond.evaluate([{"created_at": old_date}])
+        old_date = (_local_now() - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        met, _ = cond.evaluate([{"created_at": old_date}])
         assert met is True
 
     def test_evaluate_age_invalid_date(self):
+        """Evaluate age invalid date."""
         cond = PollCondition("age > 1h")
-        met, items = cond.evaluate([{"created_at": "not-a-date"}])
+        met, _ = cond.evaluate([{"created_at": "not-a-date"}])
         assert met is False
 
     def test_evaluate_unknown_type(self):
+        """Evaluate unknown type."""
         cond = PollCondition("")
         cond.condition_type = "unknown"
         met, items = cond.evaluate([{"id": 1}])
         assert met is False
-        assert items == []
+        assert not items
 
     # ---- _compare ----
 
     def test_compare_operators(self):
+        """Compare operators."""
         cond = PollCondition("count > 0")
-        assert cond._compare(5, 3) is True
+        assert cond.compare(5, 3) is True
         cond.operator = ">="
-        assert cond._compare(3, 3) is True
+        assert cond.compare(3, 3) is True
         cond.operator = "<"
-        assert cond._compare(2, 3) is True
+        assert cond.compare(2, 3) is True
         cond.operator = "<="
-        assert cond._compare(3, 3) is True
+        assert cond.compare(3, 3) is True
         cond.operator = "=="
-        assert cond._compare(3, 3) is True
+        assert cond.compare(3, 3) is True
         cond.operator = "!="
-        assert cond._compare(4, 3) is True
+        assert cond.compare(4, 3) is True
         cond.operator = "??"
-        assert cond._compare(3, 3) is False
+        assert cond.compare(3, 3) is False
 
     # ---- _compare_duration ----
 
     def test_compare_duration_operators(self):
+        """Compare duration operators."""
         cond = PollCondition("age > 1h")
         t1 = timedelta(hours=2)
         t2 = timedelta(hours=1)
 
         cond.operator = ">"
-        assert cond._compare_duration(t1, t2) is True
+        assert cond.compare_duration(t1, t2) is True
         cond.operator = ">="
-        assert cond._compare_duration(t2, t2) is True
+        assert cond.compare_duration(t2, t2) is True
         cond.operator = "<"
-        assert cond._compare_duration(t2, t1) is True
+        assert cond.compare_duration(t2, t1) is True
         cond.operator = "<="
-        assert cond._compare_duration(t2, t2) is True
+        assert cond.compare_duration(t2, t2) is True
         cond.operator = "??"
-        assert cond._compare_duration(t1, t2) is False
+        assert cond.compare_duration(t1, t2) is False
 
 
 # ==================== PollSource ====================
@@ -276,6 +322,7 @@ class TestPollSource:
     """Tests for PollSource."""
 
     def test_init(self):
+        """Init."""
         source = PollSource(
             name="test",
             source_type="gitlab_mr_list",
@@ -289,6 +336,7 @@ class TestPollSource:
 
     @pytest.mark.asyncio
     async def test_poll_updates_last_poll(self):
+        """Poll updates last poll."""
         source = PollSource(
             name="test",
             source_type="gitlab_mr_list",
@@ -301,6 +349,7 @@ class TestPollSource:
 
     @pytest.mark.asyncio
     async def test_poll_gitlab_no_server(self):
+        """Poll gitlab no server."""
         source = PollSource(
             name="test",
             source_type="gitlab_mr_list",
@@ -310,10 +359,11 @@ class TestPollSource:
         )
         met, items = await source.poll()
         assert met is False
-        assert items == []
+        assert not items
 
     @pytest.mark.asyncio
     async def test_poll_jira_no_server(self):
+        """Poll jira no server."""
         source = PollSource(
             name="test",
             source_type="jira_search",
@@ -321,22 +371,24 @@ class TestPollSource:
             condition="any",
             server=None,
         )
-        met, items = await source.poll()
+        met, _ = await source.poll()
         assert met is False
 
     @pytest.mark.asyncio
     async def test_poll_unknown_type(self):
+        """Poll unknown type."""
         source = PollSource(
             name="test",
             source_type="unknown_type",
             args={},
             condition="any",
         )
-        met, items = await source.poll()
+        met, _ = await source.poll()
         assert met is False
 
     @pytest.mark.asyncio
     async def test_poll_gitlab_success(self):
+        """Poll gitlab success."""
         server = AsyncMock()
         result_text = MagicMock()
         result_text.text = "!42 - Fix bug (author) - 2024-01-01\n!43 - New feature"
@@ -357,6 +409,7 @@ class TestPollSource:
 
     @pytest.mark.asyncio
     async def test_poll_gitlab_error(self):
+        """Poll gitlab error."""
         server = AsyncMock()
         server.call_tool.side_effect = RuntimeError("API error")
 
@@ -367,11 +420,12 @@ class TestPollSource:
             condition="any",
             server=server,
         )
-        met, items = await source.poll()
+        met, _ = await source.poll()
         assert met is False
 
     @pytest.mark.asyncio
     async def test_poll_jira_success(self):
+        """Poll jira success."""
         server = AsyncMock()
         result_text = MagicMock()
         result_text.text = "AAP-100 - Bug in billing\nAAP-200 - Feature request"
@@ -391,6 +445,7 @@ class TestPollSource:
 
     @pytest.mark.asyncio
     async def test_poll_jira_error(self):
+        """Poll jira error."""
         server = AsyncMock()
         server.call_tool.side_effect = RuntimeError("Jira down")
 
@@ -401,11 +456,35 @@ class TestPollSource:
             condition="any",
             server=server,
         )
-        met, items = await source.poll()
+        met, _ = await source.poll()
         assert met is False
 
     @pytest.mark.asyncio
-    async def test_poll_exception_in_fetch(self):
+    async def test_poll_tool_error_in_fetch(self):
+        """Poll swallows fastmcp tool errors raised while fetching."""
+        source = PollSource(
+            name="test",
+            source_type="jira_search",
+            args={},
+            condition="any",
+            server=AsyncMock(),
+        )
+        source.server.call_tool.side_effect = ToolError("boom")
+        met, items = await source.poll()
+        assert met is False
+        assert not items
+
+    @pytest.mark.asyncio
+    async def test_poll_unknown_source_type(self):
+        """Poll returns nothing for an unknown source type."""
+        source = PollSource(name="test", source_type="nope", args={}, condition="any")
+        met, items = await source.poll()
+        assert met is False
+        assert not items
+
+    @pytest.mark.asyncio
+    async def test_poll_unexpected_error_propagates(self):
+        """Poll does not hide errors outside the expected failure set."""
         source = PollSource(
             name="test",
             source_type="gitlab_mr_list",
@@ -413,18 +492,33 @@ class TestPollSource:
             condition="any",
             server=AsyncMock(),
         )
-        source.server.call_tool.side_effect = Exception("Unexpected")
+        source.server.call_tool.side_effect = KeyError("x")  # LookupError: handled
+        await source.poll()
+        source.server.call_tool.side_effect = ZeroDivisionError("bug")
+        with pytest.raises(ZeroDivisionError):
+            await source.poll()
+
+    @pytest.mark.asyncio
+    async def test_poll_exception_in_fetch(self):
+        """Poll exception in fetch."""
+        source = PollSource(
+            name="test",
+            source_type="gitlab_mr_list",
+            args={},
+            condition="any",
+            server=AsyncMock(),
+        )
+        source.server.call_tool.side_effect = RuntimeError("Unexpected")
         met, items = await source.poll()
         assert met is False
-        assert items == []
+        assert not items
 
     # ---- _parse_mr_list ----
 
     def test_parse_mr_list(self):
+        """Parse mr list."""
         source = PollSource("t", "gitlab_mr_list", {}, "any")
-        items = source._parse_mr_list(
-            "# Open MRs\n!10 - Title A - 2024-06-15\n!20 - Title B\n\n"
-        )
+        items = source.parse_mr_list("# Open MRs\n!10 - Title A - 2024-06-15\n!20 - Title B\n\n")
         assert len(items) == 2
         assert items[0]["id"] == "10"
         assert items[0]["created_at"] == "2024-06-15"
@@ -432,27 +526,31 @@ class TestPollSource:
         assert items[1]["created_at"] is None
 
     def test_parse_mr_list_empty(self):
+        """Parse mr list empty."""
         source = PollSource("t", "gitlab_mr_list", {}, "any")
-        items = source._parse_mr_list("")
-        assert items == []
+        items = source.parse_mr_list("")
+        assert not items
 
     def test_parse_mr_list_no_matches(self):
+        """Parse mr list no matches."""
         source = PollSource("t", "gitlab_mr_list", {}, "any")
-        items = source._parse_mr_list("No MRs found")
-        assert items == []
+        items = source.parse_mr_list("No MRs found")
+        assert not items
 
     # ---- _parse_jira_list ----
 
     def test_parse_jira_list(self):
+        """Parse jira list."""
         source = PollSource("t", "jira_search", {}, "any")
-        items = source._parse_jira_list("AAP-123 - Bug\nAAP-456 - Feature\n")
+        items = source.parse_jira_list("AAP-123 - Bug\nAAP-456 - Feature\n")
         assert len(items) == 2
         assert items[0]["key"] == "AAP-123"
 
     def test_parse_jira_list_empty(self):
+        """Parse jira list empty."""
         source = PollSource("t", "jira_search", {}, "any")
-        items = source._parse_jira_list("")
-        assert items == []
+        items = source.parse_jira_list("")
+        assert not items
 
 
 # ==================== PollEngine ====================
@@ -462,12 +560,14 @@ class TestPollEngine:
     """Tests for PollEngine."""
 
     def test_init(self):
+        """Init."""
         engine = PollEngine()
-        assert engine._running is False
-        assert engine.sources == {}
+        assert _private(engine, "_running") is False
+        assert not engine.sources
         assert engine.jobs == []
 
     def test_configure(self):
+        """Configure."""
         engine = PollEngine()
         engine.configure(
             poll_sources={
@@ -485,6 +585,7 @@ class TestPollEngine:
         assert len(engine.jobs) == 1
 
     def test_get_status(self):
+        """Get status."""
         engine = PollEngine()
         engine.configure(
             poll_sources={"src1": {"type": "t", "args": {}, "condition": "any"}},
@@ -499,71 +600,75 @@ class TestPollEngine:
     # ---- _hash_item ----
 
     def test_hash_item_with_id(self):
+        """Hash item with id."""
         engine = PollEngine()
-        h = engine._hash_item("job1", {"id": "42"})
-        expected = hashlib.md5("job1:42".encode(), usedforsecurity=False).hexdigest()
+        h = _private(engine, "_hash_item")("job1", {"id": "42"})
+        expected = hashlib.md5(b"job1:42", usedforsecurity=False).hexdigest()
         assert h == expected
 
     def test_hash_item_with_key(self):
+        """Hash item with key."""
         engine = PollEngine()
-        h = engine._hash_item("job1", {"key": "AAP-100"})
-        expected = hashlib.md5(
-            "job1:AAP-100".encode(), usedforsecurity=False
-        ).hexdigest()
+        h = _private(engine, "_hash_item")("job1", {"key": "AAP-100"})
+        expected = hashlib.md5(b"job1:AAP-100", usedforsecurity=False).hexdigest()
         assert h == expected
 
     def test_hash_item_fallback_to_str(self):
+        """Hash item fallback to str."""
         engine = PollEngine()
         item = {"title": "something"}
-        h = engine._hash_item("job1", item)
-        expected = hashlib.md5(
-            f"job1:{item}".encode(), usedforsecurity=False
-        ).hexdigest()
+        h = _private(engine, "_hash_item")("job1", item)
+        expected = hashlib.md5(f"job1:{item}".encode(), usedforsecurity=False).hexdigest()
         assert h == expected
 
     # ---- _filter_triggered ----
 
     def test_filter_triggered_new_items(self):
+        """Filter triggered new items."""
         engine = PollEngine()
         items = [{"id": "1"}, {"id": "2"}]
-        new = engine._filter_triggered("job1", items)
+        new = _private(engine, "_filter_triggered")("job1", items)
         assert len(new) == 2
 
     def test_filter_triggered_dedup(self):
+        """Filter triggered dedup."""
         engine = PollEngine()
         items = [{"id": "1"}, {"id": "2"}]
-        engine._filter_triggered("job1", items)
+        _private(engine, "_filter_triggered")("job1", items)
         # Second call should filter out already-triggered items
-        new = engine._filter_triggered("job1", items)
+        new = _private(engine, "_filter_triggered")("job1", items)
         assert len(new) == 0
 
     def test_filter_triggered_ttl_expiry(self):
+        """Filter triggered ttl expiry."""
         engine = PollEngine()
         items = [{"id": "1"}]
-        engine._filter_triggered("job1", items)
+        _private(engine, "_filter_triggered")("job1", items)
         # Manually expire the hash
-        for k in engine._triggered_hashes:
-            engine._triggered_hashes[k] = datetime.now() - timedelta(hours=25)
-        new = engine._filter_triggered("job1", items)
+        for k in _dedup(engine).hashes:
+            _dedup(engine).hashes[k] = _local_now() - timedelta(hours=25)
+        new = _private(engine, "_filter_triggered")("job1", items)
         assert len(new) == 1
 
     def test_filter_triggered_max_size(self):
+        """Filter triggered max size."""
         engine = PollEngine()
-        engine._max_triggered_hashes = 5
+        _dedup(engine).max_entries = 5
         # Add 10 items
         for i in range(10):
-            engine._filter_triggered("job1", [{"id": str(i)}])
+            _private(engine, "_filter_triggered")("job1", [{"id": str(i)}])
         # Should be capped after cleanup
-        engine._filter_triggered("job1", [{"id": "new"}])
-        assert len(engine._triggered_hashes) <= 6  # 5 + 1 new
+        _private(engine, "_filter_triggered")("job1", [{"id": "new"}])
+        assert len(_dedup(engine).hashes) <= 6  # 5 + 1 new
 
     # ---- _trigger_job ----
 
     @pytest.mark.asyncio
     async def test_trigger_job_no_callback(self):
+        """Trigger job no callback."""
         engine = PollEngine(job_callback=None)
         # Test verifies no exception is raised
-        await engine._trigger_job(
+        await _private(engine, "_trigger_job")(
             {"name": "test", "skill": "deploy", "inputs": {}},
             [{"id": "1"}],
         )
@@ -571,6 +676,7 @@ class TestPollEngine:
 
     @pytest.mark.asyncio
     async def test_trigger_job_with_callback(self):
+        """Trigger job with callback."""
         callback = AsyncMock()
         engine = PollEngine(job_callback=callback)
         job = {
@@ -580,7 +686,7 @@ class TestPollEngine:
             "notify": ["slack"],
         }
         items = [{"id": "1"}, {"id": "2"}]
-        await engine._trigger_job(job, items)
+        await _private(engine, "_trigger_job")(job, items)
         callback.assert_awaited_once()
         call_kwargs = callback.call_args[1]
         assert call_kwargs["job_name"] == "test_job"
@@ -592,12 +698,11 @@ class TestPollEngine:
 
     @pytest.mark.asyncio
     async def test_trigger_job_callback_error(self):
+        """Trigger job callback error."""
         callback = AsyncMock(side_effect=RuntimeError("Callback failed"))
         engine = PollEngine(job_callback=callback)
         # Test verifies no exception is raised
-        await engine._trigger_job(
-            {"name": "test", "skill": "s", "inputs": {}}, [{"id": "1"}]
-        )
+        await _private(engine, "_trigger_job")({"name": "test", "skill": "s", "inputs": {}}, [{"id": "1"}])
         callback.assert_awaited_once()
         assert callback.await_count == 1
 
@@ -605,6 +710,7 @@ class TestPollEngine:
 
     @pytest.mark.asyncio
     async def test_poll_now_source_not_found(self):
+        """Poll now source not found."""
         engine = PollEngine()
         result = await engine.poll_now("nonexistent")
         assert result["success"] is False
@@ -612,6 +718,7 @@ class TestPollEngine:
 
     @pytest.mark.asyncio
     async def test_poll_now_success(self):
+        """Poll now success."""
         engine = PollEngine()
         source = PollSource(
             name="test",
@@ -632,6 +739,7 @@ class TestPollEngine:
 
     @pytest.mark.asyncio
     async def test_poll_now_limits_items(self):
+        """Poll now limits items."""
         engine = PollEngine()
         source = PollSource(
             name="test",
@@ -653,22 +761,24 @@ class TestPollEngine:
 
     @pytest.mark.asyncio
     async def test_start_stop(self):
+        """Start stop."""
         engine = PollEngine()
         engine.configure(poll_sources={}, poll_jobs=[])
         await engine.start()
-        assert engine._running is True
-        assert engine._task is not None
+        assert _private(engine, "_running") is True
+        assert _private(engine, "_task") is not None
         await engine.stop()
-        assert engine._running is False
+        assert _private(engine, "_running") is False
 
     @pytest.mark.asyncio
     async def test_start_idempotent(self):
+        """Start idempotent."""
         engine = PollEngine()
         engine.configure(poll_sources={}, poll_jobs=[])
         await engine.start()
-        task1 = engine._task
+        task1 = _private(engine, "_task")
         await engine.start()  # Should not create another task
-        assert engine._task is task1
+        assert _private(engine, "_task") is task1
         await engine.stop()
 
 
@@ -679,20 +789,21 @@ class TestGlobalFunctions:
     """Tests for module-level convenience functions."""
 
     def test_init_poll_engine(self):
+        """Init poll engine."""
         callback = AsyncMock()
         engine = init_poll_engine(job_callback=callback)
         assert isinstance(engine, PollEngine)
         assert engine.job_callback is callback
 
     def test_get_poll_engine(self):
+        """Get poll engine."""
         init_poll_engine()
         engine = get_poll_engine()
         assert isinstance(engine, PollEngine)
 
     def test_get_poll_engine_none(self):
-        import tool_modules.aa_workflow.src.poll_engine as mod
-
-        original = mod._poll_engine
-        mod._poll_engine = None
+        """Get poll engine none."""
+        original = _private(poll_module, "_REGISTRY").engine
+        _private(poll_module, "_REGISTRY").engine = None
         assert get_poll_engine() is None
-        mod._poll_engine = original
+        _private(poll_module, "_REGISTRY").engine = original
