@@ -1,5 +1,9 @@
 """Tests for scripts/common/context_extractor.py - Slack context extraction."""
 
+# The suite calls extractor helpers directly and keeps exact empty-container checks.
+# pylint: disable=attribute-defined-outside-init,missing-function-docstring,protected-access
+# pylint: disable=too-many-public-methods,use-implicit-booleaness-not-comparison
+
 import json
 from unittest.mock import AsyncMock
 
@@ -10,6 +14,7 @@ from scripts.common.context_extractor import (
     ConversationContext,
     extract_context,
 )
+from tests.url_assertions import assert_text_contains_url, assert_url_list
 
 # ==================== ConversationContext ====================
 
@@ -189,7 +194,7 @@ class TestConversationContext:
         assert "## Related Issues" in desc
         assert "AAP-100" in desc
         assert "## References" in desc
-        assert "https://example.com" in desc
+        assert_text_contains_url(desc, "https://example.com")
         assert "C123" in desc
 
     def test_build_jira_description_minimal(self):
@@ -240,21 +245,16 @@ class TestContextExtractorEntities:
         assert ctx.gitlab_issues[0]["id"] == "99"
 
     def test_extract_urls_excludes_gitlab(self):
-        text = (
-            "MR: https://gitlab.example.com/org/repo/-/merge_requests/42 "
-            "also https://docs.example.com/page"
-        )
+        text = "MR: https://gitlab.example.com/org/repo/-/merge_requests/42 also https://docs.example.com/page"
         ctx = self.extractor.extract_from_text(text)
         assert len(ctx.gitlab_mrs) == 1
-        # The general URL for the docs page should be present
-        found_docs = any("docs.example.com" in u for u in ctx.urls)
-        assert found_docs
+        # GitLab URLs are classified separately and must not remain in the general list.
+        assert_url_list(ctx.urls, ["https://docs.example.com/page"])
 
     def test_extract_urls_deduplication(self):
         text = "https://a.com/1 https://a.com/1 https://a.com/2"
         ctx = self.extractor.extract_from_text(text)
-        urls_with_a = [u for u in ctx.urls if "a.com" in u]
-        assert len(urls_with_a) == 2
+        assert_url_list(ctx.urls, ["https://a.com/1", "https://a.com/2"])
 
     def test_extract_slack_users(self):
         text = "Hey <@U12ABC> can you check with <@U99XYZ>?"
@@ -296,9 +296,7 @@ class TestContextExtractorSimpleSummary:
         assert "This is a longer message" in summary
 
     def test_simple_summary_skips_short_lines(self):
-        text = (
-            "user1: ok\nuser2: This is a much longer and more meaningful message here"
-        )
+        text = "user1: ok\nuser2: This is a much longer and more meaningful message here"
         summary = self.extractor._simple_summary(text)
         assert "meaningful message" in summary
 
@@ -367,9 +365,7 @@ class TestExtractFromText:
 
     def test_extract_from_text_basic(self):
         extractor = ContextExtractor()
-        ctx = extractor.extract_from_text(
-            "user1: Please look at AAP-1234 and fix the billing bug"
-        )
+        ctx = extractor.extract_from_text("user1: Please look at AAP-1234 and fix the billing bug")
         assert "AAP-1234" in ctx.jira_issues
         assert ctx.summary != ""
         assert ctx.confidence in ("low", "medium", "high")
@@ -431,9 +427,7 @@ class TestContextExtractorAsyncExtract:
             {"user": "U2", "text": "Context message", "ts": "3.1"},
         ]
         extractor = ContextExtractor(slack_client=slack)
-        ctx = await extractor.extract(
-            "C123", message_ts="3.0", exclude_command_message=True
-        )
+        ctx = await extractor.extract("C123", message_ts="3.0", exclude_command_message=True)
         assert ctx.message_count == 1
         assert ctx.messages[0]["text"] == "Context message"
 
@@ -445,9 +439,7 @@ class TestContextExtractorAsyncExtract:
             {"user": "U2", "text": "Context message", "ts": "3.1"},
         ]
         extractor = ContextExtractor(slack_client=slack)
-        ctx = await extractor.extract(
-            "C123", message_ts="3.0", exclude_command_message=False
-        )
+        ctx = await extractor.extract("C123", message_ts="3.0", exclude_command_message=False)
         assert ctx.message_count == 2
 
     @pytest.mark.asyncio

@@ -1,5 +1,8 @@
 """Tests for server.http_client module."""
 
+# These tests exercise private client helpers and compare empty mappings by value.
+# pylint: disable=protected-access,use-implicit-booleaness-not-comparison
+
 from unittest.mock import AsyncMock
 
 import httpx
@@ -12,6 +15,7 @@ from server.http_client import (
     prometheus_client,
     quay_client,
 )
+from tests.url_assertions import assert_url
 
 
 class TestAPIClient:
@@ -76,7 +80,7 @@ class TestFactoryFunctions:
     def test_quay_client_uses_quay_base_url(self):
         """Test quay_client factory uses Quay.io API."""
         client = quay_client()
-        assert "quay.io" in client.base_url
+        assert_url(client.base_url, "https://quay.io/api/v1")
 
     def test_quay_client_optional_token(self):
         """Test quay_client works without token."""
@@ -335,9 +339,7 @@ class TestRequest:
         """Connection error returns (False, message)."""
         client = APIClient(base_url="https://api.example.com")
         mock_http = AsyncMock()
-        mock_http.request = AsyncMock(
-            side_effect=httpx.ConnectError("connection refused")
-        )
+        mock_http.request = AsyncMock(side_effect=httpx.ConnectError("connection refused"))
         mock_http.is_closed = False
 
         client._client = mock_http
@@ -352,9 +354,7 @@ class TestRequest:
         mock_request = httpx.Request("GET", "https://api.example.com/fail")
         mock_http = AsyncMock()
         mock_http.request = AsyncMock(
-            side_effect=httpx.HTTPStatusError(
-                "Server Error", request=mock_request, response=mock_response
-            )
+            side_effect=httpx.HTTPStatusError("Server Error", request=mock_request, response=mock_response)
         )
         mock_http.is_closed = False
 

@@ -42,7 +42,7 @@ class TestMarkdownToJira:
     def test_links_converted(self):
         """Markdown links should convert to Jira links."""
         result = markdown_to_jira("[text](http://example.com)")
-        assert "example.com" in result
+        assert result == "[text|http://example.com]"
 
     def test_lists_preserved(self):
         """Markdown lists should be preserved or converted."""
@@ -193,9 +193,7 @@ class TestNormalizeJiraInput:
 
     def test_skip_markdown_conversion(self):
         """Markdown conversion can be disabled."""
-        result = normalize_jira_input(
-            {"description": "**bold**"}, convert_markdown=False
-        )
+        result = normalize_jira_input({"description": "**bold**"}, convert_markdown=False)
         assert "**bold**" in result["Description"]
 
     def test_non_text_fields_preserved(self):
@@ -258,9 +256,7 @@ class TestBuildJiraYaml:
 
     def test_skip_markdown_conversion(self):
         """Markdown conversion can be disabled."""
-        result = build_jira_yaml(
-            summary="Test", description="**bold**", convert_markdown=False
-        )
+        result = build_jira_yaml(summary="Test", description="**bold**", convert_markdown=False)
         assert "**bold**" in result
 
     def test_supporting_documentation(self):

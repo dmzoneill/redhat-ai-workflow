@@ -8,7 +8,10 @@ The ``skill_file`` parameter is auto-parametrized by the ``conftest.py`` in
 this directory via ``pytest_generate_tests``.
 """
 
+from jinja2 import TemplateError
 from validate_skills import load_skill
+
+from tests.url_assertions import assert_text_contains_url
 
 
 class TestSkillTemplates:
@@ -55,15 +58,11 @@ class TestSkillTemplates:
             for arg_key, arg_val in args.items():
                 for tpl in self._collect_template_strings(arg_val):
                     try:
-                        executor._template(tpl)
-                    except Exception as exc:
+                        executor.template(tpl)
+                    except TemplateError as exc:
                         errors.append(f"step '{step_name}' arg '{arg_key}': {exc}")
 
-        assert (
-            errors == []
-        ), f"{skill_file.name} template errors in args:\n" + "\n".join(
-            f"  - {e}" for e in errors
-        )
+        assert not errors, f"{skill_file.name} template errors in args:\n" + "\n".join(f"  - {e}" for e in errors)
 
     def test_output_templates_resolve(self, skill_file, make_executor):
         """Output value templates must render without Jinja2 error."""
@@ -78,15 +77,11 @@ class TestSkillTemplates:
             value = output.get("value", "")
             for tpl in self._collect_template_strings(value):
                 try:
-                    executor._template(tpl)
-                except Exception as exc:
+                    executor.template(tpl)
+                except TemplateError as exc:
                     errors.append(f"output '{out_name}': {exc}")
 
-        assert (
-            errors == []
-        ), f"{skill_file.name} template errors in outputs:\n" + "\n".join(
-            f"  - {e}" for e in errors
-        )
+        assert not errors, f"{skill_file.name} template errors in outputs:\n" + "\n".join(f"  - {e}" for e in errors)
 
     def test_condition_templates_resolve(self, skill_file, make_executor):
         """Condition expressions must render without Jinja2 error.
@@ -104,16 +99,12 @@ class TestSkillTemplates:
                 continue
             step_name = step.get("name", "unnamed")
             try:
-                # _eval_condition internally wraps in {{ }} and renders
-                executor._eval_condition(condition)
-            except Exception as exc:
+                # eval_condition wraps the expression and renders it.
+                executor.eval_condition(condition)
+            except TemplateError as exc:
                 errors.append(f"step '{step_name}': {exc}")
 
-        assert (
-            errors == []
-        ), f"{skill_file.name} condition render errors:\n" + "\n".join(
-            f"  - {e}" for e in errors
-        )
+        assert not errors, f"{skill_file.name} condition render errors:\n" + "\n".join(f"  - {e}" for e in errors)
 
     # ------------------------------------------------------------------
     # Non-parametrized tests
@@ -123,13 +114,13 @@ class TestSkillTemplates:
         """ChainableUndefined must render missing variables as empty string."""
         executor = make_executor(context={})
 
-        result = executor._template("Hello {{ nonexistent_var }}")
+        result = executor.template("Hello {{ nonexistent_var }}")
         # ChainableUndefined renders undefined variables as empty string
         assert "nonexistent_var" not in result
         assert isinstance(result, str)
 
         # Chained attribute access should also render empty
-        result_chained = executor._template("{{ foo.bar.baz }}")
+        result_chained = executor.template("{{ foo.bar.baz }}")
         assert isinstance(result_chained, str)
         assert "foo" not in result_chained
 
@@ -150,15 +141,15 @@ class TestSkillTemplates:
         )
 
         # jira_link filter
-        result = executor._template("{{ test_text | jira_link }}")
+        result = executor.template("{{ test_text | jira_link }}")
         assert "AAP-12345" in result
-        assert "issues.redhat.com" in result
+        assert_text_contains_url(result, "https://issues.redhat.com/browse/AAP-12345")
 
         # mr_link filter
-        result = executor._template("{{ test_mr_text | mr_link }}")
+        result = executor.template("{{ test_mr_text | mr_link }}")
         assert "42" in result
         assert "merge_requests" in result
 
         # length filter
-        result = executor._template("{{ test_list | length }}")
+        result = executor.template("{{ test_list | length }}")
         assert result.strip() == "5"

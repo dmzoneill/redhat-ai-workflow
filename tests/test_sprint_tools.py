@@ -1,15 +1,15 @@
 """Tests for tool_modules/aa_workflow/src/sprint_tools.py."""
 
-import sys
-from datetime import datetime
-from pathlib import Path
+# The file is a large unittest-style suite. These checks describe that shape;
+# they are not related to the URL assertions below.
+# pylint: disable=missing-class-docstring,missing-function-docstring,too-many-arguments,too-many-positional-arguments
+
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-PROJECT_ROOT = Path(__file__).parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-
+from tests.url_assertions import assert_text_contains_url
 from tool_modules.aa_workflow.src.sprint_history import (
     CompletedSprint,
     SprintIssue,
@@ -65,7 +65,7 @@ def _state(issues=None, bot_enabled=False, processing_issue=None, last_updated="
         issues=issues or [],
         bot_enabled=bot_enabled,
         processing_issue=processing_issue,
-        last_updated=last_updated or datetime.now().isoformat(),
+        last_updated=last_updated or datetime.now(timezone.utc).isoformat(),
     )
 
 
@@ -92,15 +92,11 @@ class TestActionableStatuses:
 
 
 class TestIsActionable:
-    @pytest.mark.parametrize(
-        "status", ["New", "Refinement", "To Do", "Open", "Backlog"]
-    )
+    @pytest.mark.parametrize("status", ["New", "Refinement", "To Do", "Open", "Backlog"])
     def test_actionable(self, status):
         assert is_actionable(_issue(status=status)) is True
 
-    @pytest.mark.parametrize(
-        "status", ["In Review", "Done", "Release Pending", "Closed"]
-    )
+    @pytest.mark.parametrize("status", ["In Review", "Done", "Release Pending", "Closed"])
     def test_not_actionable(self, status):
         assert is_actionable(_issue(status=status)) is False
 
@@ -217,9 +213,7 @@ class TestSprintLoad:
         assert "No" in result
 
     def test_load_error_handling(self):
-        with patch(
-            f"{MOD}.refresh_sprint_state", side_effect=RuntimeError("Jira down")
-        ):
+        with patch(f"{MOD}.refresh_sprint_state", side_effect=RuntimeError("Jira down")):
             result = sprint_load()
         assert "Error" in result
         assert "Jira down" in result
@@ -375,9 +369,7 @@ class TestSprintSkip:
         assert "Manually skipped" in result
 
     def test_skip_failure(self):
-        with patch(
-            f"{MOD}.skip_issue", return_value={"success": False, "message": "Not found"}
-        ):
+        with patch(f"{MOD}.skip_issue", return_value={"success": False, "message": "Not found"}):
             result = sprint_skip("AAP-1")
         assert "Not found" in result
 
@@ -608,7 +600,7 @@ class TestSprintTimeline:
         assert "[approved]" in result
         assert "Issue approved" in result
         assert "chat-123" in result
-        assert "jira.example.com" in result
+        assert_text_contains_url(result, "https://jira.example.com/AAP-1")
         assert "[started]" in result
         assert "Work started" in result
 

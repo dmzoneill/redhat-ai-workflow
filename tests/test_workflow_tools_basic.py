@@ -1,5 +1,9 @@
 """Tests for tool_modules.aa_workflow.src.tools_basic module."""
 
+# Dedup state and several helpers are module-private. The suite reaches them
+# directly, and many cases are imported inside the test that mutates that state.
+# pylint: disable=import-outside-toplevel,missing-class-docstring,missing-function-docstring,protected-access
+
 import os
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,6 +12,7 @@ import httpx
 import pytest
 from fastmcp import FastMCP
 
+from tests.url_assertions import assert_url
 from tool_modules.aa_workflow.src.tools_basic import (
     _ISSUE_DEDUP_SECONDS,
     _MAX_RECENT_ISSUES,
@@ -66,9 +71,7 @@ class TestGetGithubToken:
             assert _get_github_token() == "ghp_xyz"
 
     def test_returns_none_when_no_token(self):
-        env = {
-            k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")
-        }
+        env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")}
         with patch.dict(os.environ, env, clear=True):
             result = _get_github_token()
             assert result is None or result == ""
@@ -169,11 +172,7 @@ class TestCreateGithubIssue:
         try:
             tb._recent_issues.clear()
 
-            env = {
-                k: v
-                for k, v in os.environ.items()
-                if k not in ("GITHUB_TOKEN", "GH_TOKEN")
-            }
+            env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")}
             with patch.dict(os.environ, env, clear=True):
                 result = await create_github_issue("tool", "error")
             assert result["success"] is False
@@ -193,9 +192,7 @@ class TestCreateGithubIssue:
 
             mock_response = MagicMock(spec=httpx.Response)
             mock_response.status_code = 201
-            mock_response.json.return_value = {
-                "html_url": "https://github.com/test/issues/1"
-            }
+            mock_response.json.return_value = {"html_url": "https://github.com/test/issues/1"}
 
             mock_client = AsyncMock()
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -209,7 +206,7 @@ class TestCreateGithubIssue:
                 result = await create_github_issue("tool", "error")
 
             assert result["success"] is True
-            assert "https://github.com" in result["issue_url"]
+            assert_url(result["issue_url"], "https://github.com/test/issues/1")
         finally:
             tb._recent_issues.clear()
             tb._recent_issues.update(original)
@@ -278,9 +275,7 @@ class TestCreateGithubIssue:
 
             mock_response = MagicMock(spec=httpx.Response)
             mock_response.status_code = 201
-            mock_response.json.return_value = {
-                "html_url": "https://github.com/test/issues/2"
-            }
+            mock_response.json.return_value = {"html_url": "https://github.com/test/issues/2"}
 
             mock_client = AsyncMock()
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -311,11 +306,7 @@ class TestCreateGithubIssue:
             tb._recent_issues.clear()
             tb._recent_issues["old_fp"] = time.time() - (_ISSUE_DEDUP_SECONDS + 100)
 
-            env = {
-                k: v
-                for k, v in os.environ.items()
-                if k not in ("GITHUB_TOKEN", "GH_TOKEN")
-            }
+            env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")}
             with patch.dict(os.environ, env, clear=True):
                 await create_github_issue("tool", "error")
 
@@ -337,17 +328,11 @@ class TestCreateGithubIssue:
             for i in range(_MAX_RECENT_ISSUES + 10):
                 tb._recent_issues[f"fp_{i}"] = now - i
 
-            env = {
-                k: v
-                for k, v in os.environ.items()
-                if k not in ("GITHUB_TOKEN", "GH_TOKEN")
-            }
+            env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")}
             with patch.dict(os.environ, env, clear=True):
                 await create_github_issue("tool", "unique_error_for_max_test")
 
-            assert (
-                len(tb._recent_issues) <= _MAX_RECENT_ISSUES + 1
-            )  # +1 for the newly added
+            assert len(tb._recent_issues) <= _MAX_RECENT_ISSUES + 1  # +1 for the newly added
         finally:
             tb._recent_issues.clear()
             tb._recent_issues.update(original)
@@ -362,9 +347,7 @@ class TestCreateGithubIssue:
 
             mock_response = MagicMock(spec=httpx.Response)
             mock_response.status_code = 201
-            mock_response.json.return_value = {
-                "html_url": "https://github.com/test/issues/3"
-            }
+            mock_response.json.return_value = {"html_url": "https://github.com/test/issues/3"}
 
             mock_client = AsyncMock()
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -394,9 +377,7 @@ class TestCreateGithubIssue:
 
             mock_response = MagicMock(spec=httpx.Response)
             mock_response.status_code = 201
-            mock_response.json.return_value = {
-                "html_url": "https://github.com/test/issues/4"
-            }
+            mock_response.json.return_value = {"html_url": "https://github.com/test/issues/4"}
 
             mock_client = AsyncMock()
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -426,9 +407,7 @@ class TestCreateGithubIssue:
 
             mock_response = MagicMock(spec=httpx.Response)
             mock_response.status_code = 201
-            mock_response.json.return_value = {
-                "html_url": "https://github.com/test/issues/5"
-            }
+            mock_response.json.return_value = {"html_url": "https://github.com/test/issues/5"}
 
             mock_client = AsyncMock()
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -463,9 +442,9 @@ class TestResolvePath:
                 return_value="/nonexistent/path",
             ),
             patch("os.path.isdir", return_value=False),
+            pytest.raises(ValueError, match="Unknown repository"),
         ):
-            with pytest.raises(ValueError, match="Unknown repository"):
-                resolve_path("nonexistent_repo")
+            resolve_path("nonexistent_repo")
 
     def test_returns_path_from_repo_paths(self):
         with patch.dict(REPO_PATHS, {"myrepo": "/home/user/myrepo"}, clear=True):
