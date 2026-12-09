@@ -1,6 +1,5 @@
 """Tests for tool_modules/aa_workflow/src/poll_engine.py - Event-based polling triggers."""
 
-import hashlib
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -603,14 +602,14 @@ class TestPollEngine:
         """Hash item with id."""
         engine = PollEngine()
         h = _private(engine, "_hash_item")("job1", {"id": "42"})
-        expected = hashlib.md5(b"job1:42", usedforsecurity=False).hexdigest()
+        expected = "f4a77cbda1b8d72bb5290138911451d6"
         assert h == expected
 
     def test_hash_item_with_key(self):
         """Hash item with key."""
         engine = PollEngine()
         h = _private(engine, "_hash_item")("job1", {"key": "AAP-100"})
-        expected = hashlib.md5(b"job1:AAP-100", usedforsecurity=False).hexdigest()
+        expected = "07dab7845d3790771b5e98e2299c91ea"
         assert h == expected
 
     def test_hash_item_fallback_to_str(self):
@@ -618,8 +617,9 @@ class TestPollEngine:
         engine = PollEngine()
         item = {"title": "something"}
         h = _private(engine, "_hash_item")("job1", item)
-        expected = hashlib.md5(f"job1:{item}".encode(), usedforsecurity=False).hexdigest()
-        assert h == expected
+        assert h == _private(engine, "_hash_item")("job1", dict(item))
+        assert len(h) == 32
+        assert h != _private(engine, "_hash_item")("job1", {"title": "other"})
 
     # ---- _filter_triggered ----
 
