@@ -33,16 +33,70 @@ Usage:
 
 import json
 import logging
+import sqlite3
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any
 
 import aiosqlite
 
 from server.paths import AA_CONFIG_DIR
 
 logger = logging.getLogger(__name__)
+
+
+# Whitelist of columns findings can be ordered by, to prevent SQL injection
+ALLOWED_ORDER_COLUMNS = frozenset(
+    {
+        "detected_at",
+        "severity",
+        "category",
+        "status",
+        "file",
+        "loop",
+        "detected_at DESC",
+        "detected_at ASC",
+        "severity DESC",
+        "severity ASC",
+        "category DESC",
+        "category ASC",
+        "status DESC",
+        "status ASC",
+        "file DESC",
+        "file ASC",
+    }
+)
+
+
+def _now_iso() -> str:
+    """Return the current local time as a timezone-aware ISO string (same text as before, plus the UTC offset)."""
+    return datetime.now().astimezone().isoformat()
+
+
+@dataclass
+class ScanRecord:
+    """One entry of the scan history."""
+
+    scan_type: str
+    loops_run: list[str]
+    files_scanned: int
+    findings_count: int
+    duration_ms: int
+    started_at: datetime
+
+
+@dataclass
+class LoopRunRecord:
+    """One entry of the loop run history."""
+
+    loop_name: str
+    status: str
+    iterations: int
+    findings_count: int
+    duration_ms: int
+    error: str | None = None
 
 
 class SlopDatabase:
@@ -108,7 +162,7 @@ class SlopDatabase:
     CREATE INDEX IF NOT EXISTS idx_loop_history_completed ON loop_history(completed_at);
     """
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: str | None = None):
         """
         Initialize the database.
 
@@ -121,7 +175,7 @@ class SlopDatabase:
             AA_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
             self.db_path = AA_CONFIG_DIR / "slop.db"
 
-        self._db: Optional[aiosqlite.Connection] = None
+        self._db: aiosqlite.Connection | None = None
         self._initialized = False
 
     async def initialize(self):
@@ -129,17 +183,30 @@ class SlopDatabase:
         if self._initialized:
             return
 
-        logger.info(f"Initializing slop database at {self.db_path}")
+        logger.info("Initializing slop database at %s", self.db_path)
 
-        self._db = await aiosqlite.connect(str(self.db_path))
-        self._db.row_factory = aiosqlite.Row
+        db = await aiosqlite.connect(str(self.db_path))
+        db.row_factory = aiosqlite.Row
 
         # Create tables
-        await self._db.executescript(self.SCHEMA)
-        await self._db.commit()
+        try:
+            await db.executescript(self.SCHEMA)
+            await db.commit()
+        except sqlite3.Error:
+            await db.close()
+            raise
 
+        self._db = db
         self._initialized = True
         logger.info("Slop database initialized")
+
+    async def _connection(self) -> aiosqlite.Connection:
+        """Return the open connection, initializing the database first when needed."""
+        if not self._initialized:
+            await self.initialize()
+        if self._db is None:
+            raise RuntimeError("Slop database is not open")
+        return self._db
 
     async def close(self):
         """Close the database connection."""
@@ -163,8 +230,7 @@ class SlopDatabase:
         Returns:
             Finding ID
         """
-        if not self._initialized:
-            await self.initialize()
+        db = await self._connection()
 
         finding_id = finding.get("id") or f"slop-{uuid.uuid4().hex[:12]}"
 
@@ -172,11 +238,11 @@ class SlopDatabase:
         if isinstance(raw_output, dict):
             raw_output = json.dumps(raw_output)
 
-        now = datetime.now().isoformat()
+        now = _now_iso()
 
         # Use INSERT OR IGNORE to skip duplicates, then update last_seen_at
         # The UNIQUE constraint on (file, line, category, description) prevents duplicates
-        await self._db.execute(
+        await db.execute(
             """
             INSERT INTO findings
             (id, loop, file, line, category, severity, description,
@@ -203,7 +269,7 @@ class SlopDatabase:
                 "open",
             ),
         )
-        await self._db.commit()
+        await db.commit()
 
         return finding_id
 
@@ -217,7 +283,7 @@ class SlopDatabase:
 
     async def get_findings(
         self,
-        filters: Optional[dict] = None,
+        filters: dict | None = None,
         limit: int = 100,
         offset: int = 0,
         order_by: str = "detected_at DESC",
@@ -234,11 +300,10 @@ class SlopDatabase:
         Returns:
             List of finding dicts
         """
-        if not self._initialized:
-            await self.initialize()
+        db = await self._connection()
 
         query = "SELECT * FROM findings"
-        params = []
+        params: list[Any] = []
 
         if filters:
             conditions = []
@@ -256,40 +321,20 @@ class SlopDatabase:
             if conditions:
                 query += " WHERE " + " AND ".join(conditions)
 
-        # Whitelist allowed columns to prevent SQL injection
-        ALLOWED_ORDER_COLUMNS = {
-            "detected_at",
-            "severity",
-            "category",
-            "status",
-            "file",
-            "loop",
-            "detected_at DESC",
-            "detected_at ASC",
-            "severity DESC",
-            "severity ASC",
-            "category DESC",
-            "category ASC",
-            "status DESC",
-            "status ASC",
-            "file DESC",
-            "file ASC",
-        }
         if order_by not in ALLOWED_ORDER_COLUMNS:
             order_by = "detected_at DESC"
         query += f" ORDER BY {order_by} LIMIT ? OFFSET ?"
         params.extend([limit, offset])
 
-        async with self._db.execute(query, params) as cursor:
+        async with db.execute(query, params) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
-    async def get_finding(self, finding_id: str) -> Optional[dict]:
+    async def get_finding(self, finding_id: str) -> dict | None:
         """Get a single finding by ID."""
-        if not self._initialized:
-            await self.initialize()
+        db = await self._connection()
 
-        async with self._db.execute(
+        async with db.execute(
             "SELECT * FROM findings WHERE id = ?",
             (finding_id,),
         ) as cursor:
@@ -319,8 +364,7 @@ class SlopDatabase:
         Returns:
             True if updated, False if not found
         """
-        if not self._initialized:
-            await self.initialize()
+        db = await self._connection()
 
         timestamp_field = None
         if status == "acknowledged":
@@ -329,27 +373,26 @@ class SlopDatabase:
             timestamp_field = "fixed_at"
 
         if timestamp_field:
-            await self._db.execute(
+            await db.execute(
                 f"UPDATE findings SET status = ?, {timestamp_field} = ? WHERE id = ?",
-                (status, datetime.now().isoformat(), finding_id),
+                (status, _now_iso(), finding_id),
             )
         else:
-            await self._db.execute(
+            await db.execute(
                 "UPDATE findings SET status = ? WHERE id = ?",
                 (status, finding_id),
             )
 
-        await self._db.commit()
-        return self._db.total_changes > 0
+        await db.commit()
+        return db.total_changes > 0
 
     async def delete_finding(self, finding_id: str) -> bool:
         """Delete a finding."""
-        if not self._initialized:
-            await self.initialize()
+        db = await self._connection()
 
-        await self._db.execute("DELETE FROM findings WHERE id = ?", (finding_id,))
-        await self._db.commit()
-        return self._db.total_changes > 0
+        await db.execute("DELETE FROM findings WHERE id = ?", (finding_id,))
+        await db.commit()
+        return db.total_changes > 0
 
     async def get_stats(self) -> dict:
         """
@@ -358,10 +401,9 @@ class SlopDatabase:
         Returns:
             Dict with counts by loop, category, severity, status
         """
-        if not self._initialized:
-            await self.initialize()
+        db = await self._connection()
 
-        stats = {
+        stats: dict[str, Any] = {
             "total": 0,
             "by_loop": {},
             "by_category": {},
@@ -370,122 +412,109 @@ class SlopDatabase:
         }
 
         # Total count
-        async with self._db.execute("SELECT COUNT(*) as count FROM findings") as cursor:
+        async with db.execute("SELECT COUNT(*) as count FROM findings") as cursor:
             row = await cursor.fetchone()
             stats["total"] = row["count"]
 
         # By loop
-        async with self._db.execute(
-            "SELECT loop, COUNT(*) as count FROM findings GROUP BY loop"
-        ) as cursor:
+        async with db.execute("SELECT loop, COUNT(*) as count FROM findings GROUP BY loop") as cursor:
             async for row in cursor:
                 stats["by_loop"][row["loop"]] = row["count"]
 
         # By category
-        async with self._db.execute(
-            "SELECT category, COUNT(*) as count FROM findings GROUP BY category"
-        ) as cursor:
+        async with db.execute("SELECT category, COUNT(*) as count FROM findings GROUP BY category") as cursor:
             async for row in cursor:
                 stats["by_category"][row["category"]] = row["count"]
 
         # By severity
-        async with self._db.execute(
-            "SELECT severity, COUNT(*) as count FROM findings GROUP BY severity"
-        ) as cursor:
+        async with db.execute("SELECT severity, COUNT(*) as count FROM findings GROUP BY severity") as cursor:
             async for row in cursor:
                 stats["by_severity"][row["severity"]] = row["count"]
 
         # By status
-        async with self._db.execute(
-            "SELECT status, COUNT(*) as count FROM findings GROUP BY status"
-        ) as cursor:
+        async with db.execute("SELECT status, COUNT(*) as count FROM findings GROUP BY status") as cursor:
             async for row in cursor:
                 stats["by_status"][row["status"]] = row["count"]
 
         return stats
 
-    async def add_scan_history(
-        self,
-        scan_type: str,
-        loops_run: list[str],
-        files_scanned: int,
-        findings_count: int,
-        duration_ms: int,
-        started_at: datetime,
-    ) -> int:
-        """Record a scan in history."""
-        if not self._initialized:
-            await self.initialize()
+    async def add_scan_history(self, *args: Any, **kwargs: Any) -> int:
+        """Record a scan in history.
 
-        cursor = await self._db.execute(
+        Takes the fields of ``ScanRecord`` (scan_type, loops_run, files_scanned,
+        findings_count, duration_ms, started_at), positionally or by keyword.
+        """
+        record = ScanRecord(*args, **kwargs)
+        db = await self._connection()
+
+        cursor = await db.execute(
             """
             INSERT INTO scan_history
             (scan_type, loops_run, files_scanned, findings_count, duration_ms, started_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
-                scan_type,
-                json.dumps(loops_run),
-                files_scanned,
-                findings_count,
-                duration_ms,
-                started_at.isoformat(),
+                record.scan_type,
+                json.dumps(record.loops_run),
+                record.files_scanned,
+                record.findings_count,
+                record.duration_ms,
+                record.started_at.isoformat(),
             ),
         )
-        await self._db.commit()
+        await db.commit()
         return cursor.lastrowid
 
-    async def add_loop_history(
-        self,
-        loop_name: str,
-        status: str,
-        iterations: int,
-        findings_count: int,
-        duration_ms: int,
-        error: Optional[str] = None,
-    ) -> int:
-        """Record a loop run in history."""
-        if not self._initialized:
-            await self.initialize()
+    async def add_loop_history(self, *args: Any, **kwargs: Any) -> int:
+        """Record a loop run in history.
 
-        cursor = await self._db.execute(
+        Takes the fields of ``LoopRunRecord`` (loop_name, status, iterations,
+        findings_count, duration_ms, error=None), positionally or by keyword.
+        """
+        record = LoopRunRecord(*args, **kwargs)
+        db = await self._connection()
+
+        cursor = await db.execute(
             """
             INSERT INTO loop_history
             (loop_name, status, iterations, findings_count, duration_ms, error)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (loop_name, status, iterations, findings_count, duration_ms, error),
+            (
+                record.loop_name,
+                record.status,
+                record.iterations,
+                record.findings_count,
+                record.duration_ms,
+                record.error,
+            ),
         )
-        await self._db.commit()
+        await db.commit()
         return cursor.lastrowid
 
     async def get_recent_scans(self, limit: int = 10) -> list[dict]:
         """Get recent scan history."""
-        if not self._initialized:
-            await self.initialize()
+        db = await self._connection()
 
-        async with self._db.execute(
+        async with db.execute(
             "SELECT * FROM scan_history ORDER BY completed_at DESC LIMIT ?",
             (limit,),
         ) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
-    async def get_loop_history(
-        self, loop_name: Optional[str] = None, limit: int = 10
-    ) -> list[dict]:
+    async def get_loop_history(self, loop_name: str | None = None, limit: int = 10) -> list[dict]:
         """Get loop run history."""
-        if not self._initialized:
-            await self.initialize()
+        db = await self._connection()
 
         if loop_name:
             query = "SELECT * FROM loop_history WHERE loop_name = ? ORDER BY completed_at DESC LIMIT ?"
-            params = (loop_name, limit)
+            params: tuple[Any, ...] = (loop_name, limit)
         else:
             query = "SELECT * FROM loop_history ORDER BY completed_at DESC LIMIT ?"
             params = (limit,)
 
-        async with self._db.execute(query, params) as cursor:
+        async with db.execute(query, params) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
@@ -499,19 +528,17 @@ class SlopDatabase:
         Returns:
             Number of deleted findings
         """
-        if not self._initialized:
-            await self.initialize()
+        db = await self._connection()
 
-        await self._db.execute(
+        await db.execute(
             "DELETE FROM findings WHERE detected_at < datetime('now', ?)",
             (f"-{days} days",),
         )
-        await self._db.commit()
-        return self._db.total_changes
+        await db.commit()
+        return db.total_changes
 
     async def vacuum(self):
         """Vacuum the database to reclaim space."""
-        if not self._initialized:
-            await self.initialize()
+        db = await self._connection()
 
-        await self._db.execute("VACUUM")
+        await db.execute("VACUUM")
