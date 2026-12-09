@@ -36,16 +36,32 @@ import logging
 import re
 import shutil
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, ClassVar
 
 logger = logging.getLogger(__name__)
 
+# Failures running a tool or reading its output can raise. They are logged and turned into "no findings"
+# so one bad tool doesn't stop the others; programming errors outside this set are not swallowed.
+TOOL_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    LookupError,
+    TypeError,
+    AttributeError,
+)
+
+
+def _utcnow() -> datetime:
+    """Return the current time as a timezone-aware UTC datetime."""
+    return datetime.now(tz=timezone.utc)
+
 
 @dataclass
-class Finding:
-    """A normalized code quality finding."""
+class _FindingLocation:
+    """What was found and where (first fields of Finding)."""
 
     id: str
     category: str
@@ -53,10 +69,16 @@ class Finding:
     file: str
     line: int
     description: str
+
+
+@dataclass
+class Finding(_FindingLocation):
+    """A normalized code quality finding."""
+
     suggestion: str = ""
     tool: str = ""
     raw_output: dict = field(default_factory=dict)
-    detected_at: datetime = field(default_factory=datetime.now)
+    detected_at: datetime = field(default_factory=_utcnow)
 
     def to_dict(self) -> dict:
         """Convert to dictionary for storage."""
@@ -78,7 +100,7 @@ class ExternalTools:
     """Wrapper for external code analysis tools."""
 
     # Tool configurations
-    TOOLS = {
+    TOOLS: ClassVar[dict[str, dict[str, Any]]] = {
         # Tier 1: Dedicated Slop Detectors
         "slop-detector": {
             "cmd": ["slop-detector", "--json", "--project"],
@@ -161,7 +183,7 @@ class ExternalTools:
     }
 
     # File extension to language mapping
-    EXTENSION_MAP = {
+    EXTENSION_MAP: ClassVar[dict[str, str]] = {
         ".py": "python",
         ".ts": "typescript",
         ".tsx": "tsx",
@@ -172,7 +194,7 @@ class ExternalTools:
     def __init__(self):
         """Initialize the external tools wrapper."""
         self._availability_cache: dict[str, bool] = {}
-        self._cache_time: Optional[datetime] = None
+        self._cache_time: datetime | None = None
         self._cache_ttl_seconds = 300  # 5 minutes
         self._finding_counter = 0
         # Get venv bin path for tools installed in the virtual environment
@@ -182,6 +204,49 @@ class ExternalTools:
         """Generate a unique finding ID."""
         self._finding_counter += 1
         return f"slop-{tool}-{self._finding_counter:04d}"
+
+    def _resolve_check_command(self, name: str) -> list[str] | None:
+        """Return the version-check command for a tool, or None when its program can't be found."""
+        check_cmd = list(self.TOOLS[name]["check_cmd"])  # Make a copy
+
+        # Check if base command exists (in PATH or venv)
+        base_cmd = check_cmd[0]
+        if base_cmd != "npx" and not shutil.which(base_cmd):
+            # Then check venv bin directory
+            venv_path = self._venv_bin / base_cmd
+            if not venv_path.exists():
+                logger.debug("%s: command '%s' not found", name, base_cmd)
+                return None
+            check_cmd[0] = str(venv_path)
+        return check_cmd
+
+    async def _check_tool(self, name: str) -> tuple[str, bool]:
+        """Check whether one tool is installed and answers its version check."""
+        check_cmd = self._resolve_check_command(name)
+        if check_cmd is None:
+            return name, False
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *check_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=15)
+
+            available = proc.returncode == 0
+            if available:
+                logger.debug("%s: available", name)
+            else:
+                logger.debug("%s: check failed (exit code %s)", name, proc.returncode)
+            return name, available
+
+        except asyncio.TimeoutError:
+            logger.debug("%s: check timed out", name)
+            return name, False
+        except TOOL_ERRORS as e:
+            logger.debug("%s: check error - %s", name, e)
+            return name, False
 
     async def check_availability(self, force_refresh: bool = False) -> dict[str, bool]:
         """
@@ -195,61 +260,17 @@ class ExternalTools:
         """
         # Check cache
         if not force_refresh and self._cache_time:
-            age = (datetime.now() - self._cache_time).total_seconds()
+            age = (_utcnow() - self._cache_time).total_seconds()
             if age < self._cache_ttl_seconds:
                 return self._availability_cache.copy()
 
-        results = {}
-
-        async def check_tool(name: str) -> tuple[str, bool]:
-            config = self.TOOLS[name]
-            check_cmd = list(config["check_cmd"])  # Make a copy
-
-            # Check if base command exists (in PATH or venv)
-            base_cmd = check_cmd[0]
-            if base_cmd != "npx":
-                # First check system PATH
-                if not shutil.which(base_cmd):
-                    # Then check venv bin directory
-                    venv_path = self._venv_bin / base_cmd
-                    if venv_path.exists():
-                        check_cmd[0] = str(venv_path)
-                    else:
-                        logger.debug(f"{name}: command '{base_cmd}' not found")
-                        return name, False
-
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *check_cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                _, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
-
-                available = proc.returncode == 0
-                if available:
-                    logger.debug(f"{name}: available")
-                else:
-                    logger.debug(f"{name}: check failed (exit code {proc.returncode})")
-                return name, available
-
-            except asyncio.TimeoutError:
-                logger.debug(f"{name}: check timed out")
-                return name, False
-            except Exception as e:
-                logger.debug(f"{name}: check error - {e}")
-                return name, False
-
         # Run checks in parallel
-        tasks = [check_tool(name) for name in self.TOOLS]
-        check_results = await asyncio.gather(*tasks)
-
-        for name, available in check_results:
-            results[name] = available
+        check_results = await asyncio.gather(*(self._check_tool(name) for name in self.TOOLS))
+        results = dict(check_results)
 
         # Update cache
         self._availability_cache = results
-        self._cache_time = datetime.now()
+        self._cache_time = _utcnow()
 
         return results
 
@@ -287,11 +308,7 @@ class ExternalTools:
         Returns:
             List of tool names that detect this category
         """
-        return [
-            name
-            for name, config in self.TOOLS.items()
-            if category in config.get("detects", [])
-        ]
+        return [name for name, config in self.TOOLS.items() if category in config.get("detects", [])]
 
     async def run_tool(self, tool: str, path: str) -> list[Finding]:
         """
@@ -305,13 +322,13 @@ class ExternalTools:
             List of Finding objects
         """
         if tool not in self.TOOLS:
-            logger.error(f"Unknown tool: {tool}")
+            logger.error("Unknown tool: %s", tool)
             return []
 
         # Check if tool is available before trying to run it
         availability = await self.check_availability()
         if not availability.get(tool, False):
-            logger.debug(f"Skipping {tool} - not available")
+            logger.debug("Skipping %s - not available", tool)
             return []
 
         config = self.TOOLS[tool]
@@ -325,7 +342,7 @@ class ExternalTools:
             if venv_path.exists():
                 cmd[0] = str(venv_path)
 
-        logger.info(f"Running {tool} on {path}")
+        logger.info("Running %s on %s", tool, path)
 
         proc = None
         try:
@@ -335,7 +352,7 @@ class ExternalTools:
                 stderr=asyncio.subprocess.PIPE,
             )
 
-            stdout, stderr = await asyncio.wait_for(
+            stdout, _ = await asyncio.wait_for(
                 proc.communicate(),
                 timeout=timeout,
             )
@@ -345,27 +362,26 @@ class ExternalTools:
             # Parse based on tool
             parser = getattr(self, f"_parse_{tool.replace('-', '_')}", None)
             if parser:
-                return parser(output, path)
-            else:
-                logger.warning(f"No parser for {tool}, returning raw output")
-                return []
+                return parser(output)
+            logger.warning("No parser for %s, returning raw output", tool)
+            return []
 
         except asyncio.TimeoutError:
             # Kill the subprocess on timeout to prevent zombie processes
             if proc is not None:
                 proc.kill()
                 await proc.wait()
-            logger.error(f"{tool} timed out after {timeout}s")
+            logger.error("%s timed out after %ss", tool, timeout)
             return []
-        except Exception as e:
+        except TOOL_ERRORS:
             # Ensure cleanup on any error
             if proc is not None and proc.returncode is None:
                 proc.kill()
                 await proc.wait()
-            logger.exception(f"{tool} error: {e}")
+            logger.exception("%s error", tool)
             return []
 
-    def _parse_radon(self, output: str, path: str) -> list[Finding]:
+    def _parse_radon(self, output: str) -> list[Finding]:
         """Parse radon cyclomatic complexity output."""
         findings = []
 
@@ -412,7 +428,7 @@ class ExternalTools:
 
         return findings
 
-    def _parse_vulture(self, output: str, path: str) -> list[Finding]:
+    def _parse_vulture(self, output: str) -> list[Finding]:
         """Parse vulture dead code output."""
         findings = []
 
@@ -452,7 +468,7 @@ class ExternalTools:
 
         return findings
 
-    def _parse_bandit(self, output: str, path: str) -> list[Finding]:
+    def _parse_bandit(self, output: str) -> list[Finding]:
         """Parse bandit security scan output."""
         findings = []
 
@@ -461,7 +477,6 @@ class ExternalTools:
 
             for result in data.get("results", []):
                 severity = result.get("issue_severity", "LOW").lower()
-                result.get("issue_confidence", "LOW")
 
                 # Map bandit severity
                 severity_map = {
@@ -490,7 +505,7 @@ class ExternalTools:
 
         return findings
 
-    def _parse_ruff(self, output: str, path: str) -> list[Finding]:
+    def _parse_ruff(self, output: str) -> list[Finding]:
         """Parse ruff linter output."""
         findings = []
 
@@ -519,11 +534,7 @@ class ExternalTools:
                         file=issue.get("filename", ""),
                         line=location.get("row", 0),
                         description=f"[{code}] {issue.get('message', '')}",
-                        suggestion=(
-                            issue.get("fix", {}).get("message", "")
-                            if issue.get("fix")
-                            else ""
-                        ),
+                        suggestion=(issue.get("fix", {}).get("message", "") if issue.get("fix") else ""),
                         tool="ruff",
                         raw_output=issue,
                     )
@@ -534,7 +545,7 @@ class ExternalTools:
 
         return findings
 
-    def _parse_mypy(self, output: str, path: str) -> list[Finding]:
+    def _parse_mypy(self, output: str) -> list[Finding]:
         """Parse mypy type checking output."""
         findings = []
 
@@ -547,7 +558,7 @@ class ExternalTools:
 
             match = re.match(pattern, line)
             if match:
-                file_path, lineno, col, level, message = match.groups()
+                file_path, lineno, _, level, message = match.groups()
 
                 # Map level to severity
                 severity_map = {
@@ -573,7 +584,7 @@ class ExternalTools:
 
         return findings
 
-    def _parse_jscpd(self, output: str, path: str) -> list[Finding]:
+    def _parse_jscpd(self, output: str) -> list[Finding]:
         """Parse jscpd code duplication output."""
         findings = []
 
@@ -617,7 +628,7 @@ class ExternalTools:
 
         return findings
 
-    def _parse_slop_detector(self, output: str, path: str) -> list[Finding]:
+    def _parse_slop_detector(self, output: str) -> list[Finding]:
         """Parse ai-slop-detector output."""
         findings = []
 
@@ -644,7 +655,7 @@ class ExternalTools:
 
         return findings
 
-    def _parse_karpeslop(self, output: str, path: str) -> list[Finding]:
+    def _parse_karpeslop(self, output: str) -> list[Finding]:
         """Parse karpeslop output."""
         findings = []
 
@@ -696,7 +707,7 @@ class ExternalTools:
         tools_to_run = [t for t in applicable if availability.get(t)]
 
         if not tools_to_run:
-            logger.warning(f"No tools available for {path}")
+            logger.warning("No tools available for %s", path)
             return []
 
         # Run tools in parallel
