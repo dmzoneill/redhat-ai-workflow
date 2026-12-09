@@ -348,6 +348,14 @@ class JobRunner:  # pylint: disable=too-few-public-methods
             logger.warning("vpn_connect error: %s", exc)
             return False
 
+    async def execute_job(self, job_name: str, skill: Any, inputs: dict, notify: list[str]):
+        """Run a job with the given skill, inputs and notification channels.
+
+        Public entry point for callers outside the scheduler, such as the cron daemon's manual run_job. It runs
+        exactly like _execute_job with its default persona, retry and timeout settings.
+        """
+        await self._execute_job(job_name, skill, inputs, notify)
+
     async def _execute_job(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         job_name: str,

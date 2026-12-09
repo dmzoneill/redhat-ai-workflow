@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Cron Scheduler Daemon
 
@@ -32,23 +31,46 @@ D-Bus:
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
-# Add project root to path for imports
-PROJECT_ROOT = Path(__file__).parent.parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-
-from server.paths import CRON_STATE_FILE  # noqa: E402
-from services.base.daemon import BaseDaemon  # noqa: E402
-from services.base.dbus import DaemonDBusBase  # noqa: E402
-from services.base.sleep_wake import SleepWakeAwareDaemon  # noqa: E402
+from server.config_manager import config as config_manager
+from server.paths import CRON_STATE_FILE
+from server.state_manager import state as state_manager
+from services.base.daemon import BaseDaemon
+from services.base.dbus import DaemonDBusBase
+from services.base.sleep_wake import SleepWakeAwareDaemon
+from tool_modules.aa_workflow.src.scheduler import (
+    CronScheduler,
+    get_scheduler,
+    init_scheduler,
+    start_scheduler,
+    stop_scheduler,
+)
+from tool_modules.aa_workflow.src.scheduler_config import SchedulerConfig
 
 logger = logging.getLogger(__name__)
+
+# Failures a D-Bus request, a state/config update or a state write can raise. They are reported to the caller
+# (or logged) instead of stopping the daemon; programming errors outside this set are not swallowed.
+CRON_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    LookupError,
+    TypeError,
+    AttributeError,
+)
+
+# Name of the scheduler's internal config-watcher job, which is not a user job
+CONFIG_WATCHER_JOB_ID = "_config_watcher"
 
 
 class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
@@ -64,15 +86,16 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
     interface_name = "com.aiworkflow.BotCron"
 
     def __init__(self, verbose: bool = False, enable_dbus: bool = False):
+        """Initialize the daemon with its D-Bus handlers."""
         # Initialize all parent classes
         BaseDaemon.__init__(self, verbose=verbose, enable_dbus=enable_dbus)
         DaemonDBusBase.__init__(self)
         # SleepWakeAwareDaemon doesn't need explicit init
 
-        self._scheduler = None
+        self._scheduler: CronScheduler | None = None
         self._jobs_executed = 0
         self._jobs_failed = 0
-        self._state_writer_task = None
+        self._state_writer_task: asyncio.Task | None = None
 
         # Register custom D-Bus method handlers
         self.register_handler("run_job", self._handle_run_job)
@@ -85,6 +108,68 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         self.register_handler("write_state", self._handle_write_state)
         self.register_handler("get_state", self._handle_get_state)
 
+    # ==================== Shared helpers ====================
+
+    def _active_jobs(self) -> list:
+        """Return the scheduler's user jobs (everything except the config watcher)."""
+        if not self._scheduler or not self._scheduler.scheduler:
+            return []
+        return [job for job in self._scheduler.scheduler.get_jobs() if job.id != CONFIG_WATCHER_JOB_ID]
+
+    def _job_summaries(self) -> list[dict]:
+        """Return name and next run time (as text) for each scheduled user job."""
+        return [
+            {"name": job.id, "next_run": str(job.next_run_time) if job.next_run_time else None}
+            for job in self._active_jobs()
+        ]
+
+    def _job_states(self, scheduler: CronScheduler) -> list[dict]:
+        """Return every configured job with its resolved enabled flag and next run time."""
+        next_runs = {
+            job.id: job.next_run_time.isoformat() if job.next_run_time else None for job in self._active_jobs()
+        }
+
+        jobs = []
+        for job_config in scheduler.config.jobs:
+            job_name = job_config.get("name", "")
+
+            runtime_state = state_manager.get("jobs", job_name, {})
+            if isinstance(runtime_state, dict) and "enabled" in runtime_state:
+                is_enabled = runtime_state["enabled"]
+            else:
+                is_enabled = job_config.get("enabled", True)
+
+            jobs.append(
+                {
+                    "name": job_name,
+                    "description": job_config.get("description", ""),
+                    "skill": job_config.get("skill", ""),
+                    "cron": job_config.get("cron", ""),
+                    "trigger": job_config.get("trigger", "cron"),
+                    "persona": job_config.get("persona", ""),
+                    "enabled": is_enabled,
+                    "notify": job_config.get("notify", []),
+                    "next_run": next_runs.get(job_name),
+                }
+            )
+        return jobs
+
+    def _build_cron_state(self, scheduler: CronScheduler) -> dict:
+        """Build the cron state shown in the UI and written to the state file."""
+        jobs = self._job_states(scheduler)
+        history = scheduler.execution_log.get_recent(20)
+        config = scheduler.config
+
+        return {
+            "enabled": config.enabled if config else True,
+            "timezone": str(config.timezone) if config else "UTC",
+            "execution_mode": config.execution_mode if config else "claude_cli",
+            "jobs": jobs,
+            "history": history,
+            "total_history": len(history),
+            "updated_at": datetime.now().astimezone().replace(tzinfo=None).isoformat(),
+        }
+
     # ==================== D-Bus Interface Methods ====================
 
     async def get_service_stats(self) -> dict:
@@ -93,26 +178,12 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             "jobs_executed": self._jobs_executed,
             "jobs_failed": self._jobs_failed,
             "enabled": self._scheduler.config.enabled if self._scheduler else False,
-            "execution_mode": (
-                self._scheduler.config.execution_mode if self._scheduler else "unknown"
-            ),
-            "timezone": (
-                self._scheduler.config.timezone if self._scheduler else "unknown"
-            ),
+            "execution_mode": (self._scheduler.config.execution_mode if self._scheduler else "unknown"),
+            "timezone": (self._scheduler.config.timezone if self._scheduler else "unknown"),
         }
 
         if self._scheduler:
-            jobs = []
-            for job in self._scheduler.scheduler.get_jobs():
-                if job.id != "_config_watcher":
-                    jobs.append(
-                        {
-                            "name": job.id,
-                            "next_run": (
-                                str(job.next_run_time) if job.next_run_time else None
-                            ),
-                        }
-                    )
+            jobs = self._job_summaries()
             stats["jobs"] = jobs
             stats["job_count"] = len(jobs)
 
@@ -150,12 +221,10 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
         # Check if scheduler is actually running
         if self._scheduler:
-            checks["scheduler_running"] = self._scheduler.scheduler.running
+            checks["scheduler_running"] = bool(self._scheduler.scheduler and self._scheduler.scheduler.running)
 
             # Check if jobs are scheduled
-            jobs = self._scheduler.scheduler.get_jobs()
-            active_jobs = [j for j in jobs if j.id != "_config_watcher"]
-            checks["jobs_scheduled"] = len(active_jobs) > 0
+            checks["jobs_scheduled"] = len(self._active_jobs()) > 0
 
             # Check job failure rate (if we've executed jobs)
             total_executed = self._jobs_executed + self._jobs_failed
@@ -207,11 +276,11 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                     skill = job_config.get("skill")
                     inputs = job_config.get("inputs", {})
                     notify = job_config.get("notify", ["memory"])
-                    await self._scheduler._execute_job(job_name, skill, inputs, notify)
+                    await self._scheduler.execute_job(job_name, skill, inputs, notify)
                     return {"success": True, "job": job_name}
 
             return {"success": False, "error": f"Job not found: {job_name}"}
-        except Exception as e:
+        except CRON_ERRORS as e:
             return {"success": False, "error": str(e)}
 
     async def _handle_list_jobs(self) -> dict:
@@ -219,20 +288,9 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         if not self._scheduler:
             return {"jobs": []}
 
-        jobs = []
-        for job in self._scheduler.scheduler.get_jobs():
-            if job.id != "_config_watcher":
-                jobs.append(
-                    {
-                        "name": job.id,
-                        "next_run": (
-                            str(job.next_run_time) if job.next_run_time else None
-                        ),
-                    }
-                )
-        return {"jobs": jobs}
+        return {"jobs": self._job_summaries()}
 
-    async def _handle_get_history(self, limit: int = 20, **kwargs) -> dict:
+    async def _handle_get_history(self, limit: int = 20, **_kwargs) -> dict:
         """Handle D-Bus request to get execution history."""
         if not self._scheduler:
             return {
@@ -251,20 +309,18 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         source of truth for the default; state.json overrides at runtime.
         """
         try:
-            from server.state_manager import state as state_manager
-
             state_manager.set_service_enabled("scheduler", enabled, flush=True)
 
             if self._scheduler:
-                self._scheduler.config.reload()
+                self._scheduler.reload_config()
 
             return {
                 "success": True,
                 "enabled": enabled,
                 "message": f"Scheduler {'enabled' if enabled else 'disabled'}",
             }
-        except Exception as e:
-            logger.error(f"Failed to toggle scheduler: {e}")
+        except CRON_ERRORS as e:
+            logger.error("Failed to toggle scheduler: %s", e)
             return {"success": False, "error": str(e)}
 
     async def _handle_toggle_job(self, job_name: str, enabled: bool) -> dict:
@@ -274,12 +330,10 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         field is the source of truth; state.json overrides at runtime.
         """
         try:
-            from server.state_manager import state as state_manager
-
             state_manager.set_job_enabled(job_name, enabled, flush=True)
 
             if self._scheduler:
-                self._scheduler.config.reload()
+                self._scheduler.reload_config()
 
             return {
                 "success": True,
@@ -287,15 +341,13 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                 "enabled": enabled,
                 "message": f"Job '{job_name}' {'enabled' if enabled else 'disabled'}",
             }
-        except Exception as e:
-            logger.error(f"Failed to toggle job {job_name}: {e}")
+        except CRON_ERRORS as e:
+            logger.error("Failed to toggle job %s: %s", job_name, e)
             return {"success": False, "error": str(e)}
 
-    async def _handle_update_config(self, section: str, key: str, value) -> dict:
+    async def _handle_update_config(self, section: str, key: str, value: Any) -> dict:
         """Handle D-Bus request to update a config value."""
         try:
-            from server.config_manager import config as config_manager
-
             section_data = config_manager.get(section, default={})
             if not isinstance(section_data, dict):
                 section_data = {}
@@ -318,21 +370,15 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                 "section": section,
                 "key": key,
                 "value": value,
-                "message": (
-                    f"Updated config: {section}.{key}"
-                    if key
-                    else f"Updated config: {section}"
-                ),
+                "message": (f"Updated config: {section}.{key}" if key else f"Updated config: {section}"),
             }
-        except Exception as e:
-            logger.error(f"Failed to update config {section}.{key}: {e}")
+        except CRON_ERRORS as e:
+            logger.error("Failed to update config %s.%s: %s", section, key, e)
             return {"success": False, "error": str(e)}
 
-    async def _handle_get_config(self, section: str, key: str = None) -> dict:
+    async def _handle_get_config(self, section: str, key: str | None = None) -> dict:
         """Handle D-Bus request to get a config value."""
         try:
-            from server.config_manager import config as config_manager
-
             section_data = config_manager.get(section, default={})
 
             if key:
@@ -344,10 +390,9 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                     else:
                         return {"success": True, "value": None}
                 return {"success": True, "value": value}
-            else:
-                return {"success": True, "value": section_data}
-        except Exception as e:
-            logger.error(f"Failed to get config {section}.{key}: {e}")
+            return {"success": True, "value": section_data}
+        except CRON_ERRORS as e:
+            logger.error("Failed to get config %s.%s: %s", section, key, e)
             return {"success": False, "error": str(e)}
 
     async def _handle_write_state(self) -> dict:
@@ -355,78 +400,19 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         try:
             await self._write_state()
             return {"success": True, "file": str(CRON_STATE_FILE)}
-        except Exception as e:
+        except CRON_ERRORS as e:
             return {"success": False, "error": str(e)}
 
-    async def _handle_get_state(self, **kwargs) -> dict:
+    async def _handle_get_state(self, **_kwargs) -> dict:
         """Get full cron state for UI."""
         if not self._scheduler:
             return {"success": False, "error": "Scheduler not initialized"}
 
         try:
-            from server.state_manager import state as state_manager
+            return {"success": True, "state": self._build_cron_state(self._scheduler)}
 
-            scheduled_jobs = {}
-            for job in self._scheduler.scheduler.get_jobs():
-                if job.id != "_config_watcher":
-                    scheduled_jobs[job.id] = {
-                        "next_run": (
-                            job.next_run_time.isoformat() if job.next_run_time else None
-                        ),
-                    }
-
-            jobs = []
-            for job_config in self._scheduler.config.jobs:
-                job_name = job_config.get("name", "")
-                scheduled = scheduled_jobs.get(job_name, {})
-
-                config_enabled = job_config.get("enabled", True)
-                runtime_state = state_manager.get("jobs", job_name, {})
-                if isinstance(runtime_state, dict) and "enabled" in runtime_state:
-                    is_enabled = runtime_state["enabled"]
-                else:
-                    is_enabled = config_enabled
-
-                jobs.append(
-                    {
-                        "name": job_name,
-                        "description": job_config.get("description", ""),
-                        "skill": job_config.get("skill", ""),
-                        "cron": job_config.get("cron", ""),
-                        "trigger": job_config.get("trigger", "cron"),
-                        "persona": job_config.get("persona", ""),
-                        "enabled": is_enabled,
-                        "notify": job_config.get("notify", []),
-                        "next_run": scheduled.get("next_run"),
-                    }
-                )
-
-            history = self._scheduler.execution_log.get_recent(20)
-
-            cron_state = {
-                "enabled": (
-                    self._scheduler.config.enabled if self._scheduler.config else True
-                ),
-                "timezone": (
-                    str(self._scheduler.config.timezone)
-                    if self._scheduler.config
-                    else "UTC"
-                ),
-                "execution_mode": (
-                    self._scheduler.config.execution_mode
-                    if self._scheduler.config
-                    else "claude_cli"
-                ),
-                "jobs": jobs,
-                "history": history,
-                "total_history": len(history),
-                "updated_at": datetime.now().isoformat(),
-            }
-
-            return {"success": True, "state": cron_state}
-
-        except Exception as e:
-            logger.error(f"Failed to get cron state: {e}")
+        except CRON_ERRORS as e:
+            logger.error("Failed to get cron state: %s", e)
             return {"success": False, "error": str(e)}
 
     # ==================== Sleep/Wake Handling ====================
@@ -437,10 +423,9 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
         try:
             if self._scheduler:
-                jobs = self._scheduler.scheduler.get_jobs()
-                active_jobs = [j for j in jobs if j.id != "_config_watcher"]
+                active_jobs = self._active_jobs()
 
-                logger.info(f"After wake: {len(active_jobs)} scheduled jobs")
+                logger.info("After wake: %d scheduled jobs", len(active_jobs))
                 print(f"   Active jobs: {len(active_jobs)}")
 
                 for job in active_jobs[:5]:
@@ -448,8 +433,8 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
             print("   Wake handling complete\n")
 
-        except Exception as e:
-            logger.error(f"Error handling system wake: {e}")
+        except CRON_ERRORS as e:
+            logger.error("Error handling system wake: %s", e)
             print(f"   Wake handling error: {e}\n")
 
     # ==================== Daemon Lifecycle ====================
@@ -457,11 +442,6 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
     async def startup(self):
         """Initialize daemon resources."""
         await super().startup()
-        from tool_modules.aa_workflow.src.scheduler import (
-            get_scheduler,
-            init_scheduler,
-            start_scheduler,
-        )
 
         print("=" * 60)
         print("Cron Scheduler Daemon")
@@ -508,9 +488,8 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
         # Print next run times
         print("Next scheduled runs:")
-        for job in self._scheduler.scheduler.get_jobs():
-            if job.id != "_config_watcher":
-                print(f"   {job.id}: {job.next_run_time}")
+        for job in self._active_jobs():
+            print(f"   {job.id}: {job.next_run_time}")
 
         # Start sleep/wake monitor
         await self.start_sleep_monitor()
@@ -540,95 +519,36 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                 await asyncio.sleep(30)
             except asyncio.CancelledError:
                 break
-            except Exception as e:
-                logger.error(f"State writer error: {e}")
+            except CRON_ERRORS as e:
+                logger.error("State writer error: %s", e)
                 await asyncio.sleep(30)
+
+    @staticmethod
+    def _write_state_file(cron_state: dict) -> None:
+        """Write the cron state to CRON_STATE_FILE atomically (temp file, then rename)."""
+        CRON_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temp_fd, temp_path = tempfile.mkstemp(suffix=".tmp", prefix="cron_state_", dir=CRON_STATE_FILE.parent)
+        try:
+            with os.fdopen(temp_fd, "w") as f:
+                json.dump(cron_state, f, indent=2, default=str)
+            Path(temp_path).replace(CRON_STATE_FILE)
+        except Exception:
+            try:
+                Path(temp_path).unlink()
+            except OSError as exc:
+                logger.debug("OS operation failed: %s", exc)
+            raise
 
     async def _write_state(self):
         """Write current cron state to cron_state.json."""
-        import json
-        import tempfile
-
         if not self._scheduler:
             return
 
         try:
-            from server.state_manager import state as state_manager
+            self._write_state_file(self._build_cron_state(self._scheduler))
 
-            scheduled_jobs = {}
-            for job in self._scheduler.scheduler.get_jobs():
-                if job.id != "_config_watcher":
-                    scheduled_jobs[job.id] = {
-                        "next_run": (
-                            job.next_run_time.isoformat() if job.next_run_time else None
-                        ),
-                    }
-
-            jobs = []
-            for job_config in self._scheduler.config.jobs:
-                job_name = job_config.get("name", "")
-                scheduled = scheduled_jobs.get(job_name, {})
-
-                config_enabled = job_config.get("enabled", True)
-                runtime_state = state_manager.get("jobs", job_name, {})
-                if isinstance(runtime_state, dict) and "enabled" in runtime_state:
-                    is_enabled = runtime_state["enabled"]
-                else:
-                    is_enabled = config_enabled
-
-                jobs.append(
-                    {
-                        "name": job_name,
-                        "description": job_config.get("description", ""),
-                        "skill": job_config.get("skill", ""),
-                        "cron": job_config.get("cron", ""),
-                        "trigger": job_config.get("trigger", "cron"),
-                        "persona": job_config.get("persona", ""),
-                        "enabled": is_enabled,
-                        "notify": job_config.get("notify", []),
-                        "next_run": scheduled.get("next_run"),
-                    }
-                )
-
-            history = self._scheduler.execution_log.get_recent(20)
-
-            cron_state = {
-                "enabled": (
-                    self._scheduler.config.enabled if self._scheduler.config else True
-                ),
-                "timezone": (
-                    str(self._scheduler.config.timezone)
-                    if self._scheduler.config
-                    else "UTC"
-                ),
-                "execution_mode": (
-                    self._scheduler.config.execution_mode
-                    if self._scheduler.config
-                    else "claude_cli"
-                ),
-                "jobs": jobs,
-                "history": history,
-                "total_history": len(history),
-                "updated_at": datetime.now().isoformat(),
-            }
-
-            CRON_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            temp_fd, temp_path = tempfile.mkstemp(
-                suffix=".tmp", prefix="cron_state_", dir=CRON_STATE_FILE.parent
-            )
-            try:
-                with os.fdopen(temp_fd, "w") as f:
-                    json.dump(cron_state, f, indent=2, default=str)
-                Path(temp_path).replace(CRON_STATE_FILE)
-            except Exception:
-                try:
-                    Path(temp_path).unlink()
-                except OSError as exc:
-                    logger.debug("OS operation failed: %s", exc)
-                raise
-
-        except Exception as e:
-            logger.debug(f"Failed to write cron state: {e}")
+        except CRON_ERRORS as e:
+            logger.debug("Failed to write cron state: %s", e)
 
     async def shutdown(self):
         """Stop the daemon gracefully (BaseDaemon interface)."""
@@ -654,8 +574,6 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
         print("Stopping scheduler...")
 
-        from tool_modules.aa_workflow.src.scheduler import stop_scheduler
-
         await stop_scheduler()
 
         # Stop D-Bus
@@ -667,7 +585,7 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
     @classmethod
     def create_argument_parser(cls) -> argparse.ArgumentParser:
         """Create argument parser with cron-specific arguments."""
-        parser = BaseDaemon.create_argument_parser.__func__(cls)
+        parser = super().create_argument_parser()
         parser.add_argument(
             "--list-jobs",
             action="store_true",
@@ -678,8 +596,6 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
 def list_jobs():
     """List configured cron jobs without starting the daemon."""
-    from tool_modules.aa_workflow.src.scheduler import SchedulerConfig
-
     config = SchedulerConfig()
 
     print("Configured Cron Jobs")
@@ -696,7 +612,7 @@ def list_jobs():
 
     for job in cron_jobs:
         # Resolved enabled state (config.json first, state.json override)
-        enabled = "[enabled]" if config._is_job_enabled(job) else "[disabled]"
+        enabled = "[enabled]" if config.job_is_enabled(job) else "[disabled]"
         print(f"{enabled} {job.get('name')}")
         print(f"   Schedule: {job.get('cron')}")
         print(f"   Skill: {job.get('skill')}")
@@ -709,8 +625,6 @@ def list_jobs():
 
 def main():
     """Main entry point."""
-    import sys
-
     # Handle --list-jobs before BaseDaemon.main() takes over
     if "--list-jobs" in sys.argv:
         list_jobs()
