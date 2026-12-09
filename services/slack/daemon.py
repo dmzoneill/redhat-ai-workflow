@@ -355,8 +355,6 @@ class SlackDaemon(SlackMessageHandling, DaemonDBusBase, BaseDaemon):
 
                 await asyncio.sleep(1)
 
-            except asyncio.CancelledError:
-                break
             except SLACK_ERRORS as e:
                 self.parts.ui.print_error(str(e))
                 # Track failures for health monitoring
