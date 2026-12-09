@@ -78,6 +78,14 @@ class NotesLifecycleMixin(DynamicFields):  # pylint: disable=too-few-public-meth
         logger.info("CLEANUP: Ready for new meeting")
         logger.info("=" * 60)
 
+    async def cleanup_stale_meeting(self) -> None:
+        """Clean up after a meeting whose browser was closed unexpectedly (public entry point).
+
+        Callers outside the bot, such as the meet daemon after a system wake, use this; the bot itself calls
+        the underlying cleanup directly.
+        """
+        await self._cleanup_stale_meeting()
+
     # Live flow kept together after the duplicate copy was removed.
     # pylint: disable-next=too-many-branches,too-many-statements
     async def _cleanup_stale_meeting(

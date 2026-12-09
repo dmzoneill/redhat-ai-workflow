@@ -31,8 +31,11 @@ D-Bus:
 """
 
 import asyncio
+import json
 import logging
 import os
+import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -41,11 +44,17 @@ from server.paths import MEET_STATE_FILE
 from services.base.daemon import BaseDaemon
 from services.base.dbus import DaemonDBusBase
 from services.base.sleep_wake import SleepWakeAwareDaemon
+from tool_modules.aa_meet_bot.src.meeting_scheduler import RECOVERABLE_ERRORS, MeetingScheduler, init_scheduler
 
 logger = logging.getLogger(__name__)
 
 # Suppress noisy Google API cache warning
 logging.getLogger("googleapiclient.discovery_cache").setLevel(logging.ERROR)
+
+
+def _local_now() -> datetime:
+    """Return the current local time as a naive datetime (the format the state file has always used)."""
+    return datetime.now().astimezone().replace(tzinfo=None)
 
 
 class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
@@ -61,13 +70,16 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
     interface_name = "com.aiworkflow.BotMeet"
 
     def __init__(self, verbose: bool = False, enable_dbus: bool = False):
+        """Initialize the daemon and register its D-Bus handlers."""
         BaseDaemon.__init__(self, verbose=verbose, enable_dbus=enable_dbus)
         DaemonDBusBase.__init__(self)
         SleepWakeAwareDaemon.__init__(self)
-        self._scheduler = None
+        self._scheduler: MeetingScheduler | None = None
         self._meetings_joined = 0
         self._meetings_completed = 0
-        self._state_writer_task = None
+        self._state_writer_task: asyncio.Task | None = None
+        # asyncio keeps only weak references to tasks, so background joins are referenced here until done.
+        self._join_tasks: set[asyncio.Task] = set()
 
         # Register custom D-Bus method handlers
         self.register_handler("list_meetings", self._handle_list_meetings)
@@ -92,7 +104,7 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
     async def get_service_stats(self) -> dict:
         """Return meet-specific statistics."""
-        stats = {
+        stats: dict = {
             "meetings_joined": self._meetings_joined,
             "meetings_completed": self._meetings_completed,
         }
@@ -130,9 +142,7 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         - Calendar API is accessible
         - No excessive errors
         """
-        import time as time_mod
-
-        self._last_health_check = time_mod.time()
+        self._last_health_check = time.time()
 
         checks = {
             "running": self.is_running,
@@ -143,24 +153,16 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         if self._scheduler:
             try:
                 scheduler_status = await self._scheduler.get_status()
-                checks["scheduler_polling"] = (
-                    scheduler_status.get("last_poll") is not None
-                )
+                checks["scheduler_polling"] = scheduler_status.get("last_poll") is not None
 
                 # Check if we've had recent polls (within last 5 minutes)
                 last_poll = scheduler_status.get("last_poll")
                 if last_poll:
                     try:
-                        from datetime import datetime
-
-                        poll_time = datetime.fromisoformat(
-                            last_poll.replace("Z", "+00:00")
-                        )
-                        poll_age = (
-                            datetime.now(poll_time.tzinfo) - poll_time
-                        ).total_seconds()
-                        checks["recent_poll"] = poll_age < 300  # Within 5 minutes
-                    except Exception:
+                        poll_time = datetime.fromisoformat(last_poll.replace("Z", "+00:00"))
+                        now = datetime.now(poll_time.tzinfo) if poll_time.tzinfo else _local_now()
+                        checks["recent_poll"] = (now - poll_time).total_seconds() < 300  # Within 5 minutes
+                    except (ValueError, TypeError, AttributeError):
                         checks["recent_poll"] = False
                 else:
                     checks["recent_poll"] = False
@@ -168,8 +170,8 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                 # Check for excessive errors
                 errors = scheduler_status.get("errors", [])
                 checks["no_excessive_errors"] = len(errors) < 10
-            except Exception as e:
-                logger.warning(f"Health check scheduler status failed: {e}")
+            except RECOVERABLE_ERRORS as e:
+                logger.warning("Health check scheduler status failed: %s", e)
                 checks["scheduler_polling"] = False
                 checks["recent_poll"] = False
                 checks["no_excessive_errors"] = True
@@ -218,26 +220,24 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
     async def _handle_approve_meeting(self, event_id: str, mode: str = "notes") -> dict:
         """Handle D-Bus request to pre-approve a meeting for auto-join."""
-        logger.info(
-            f"D-Bus: approve_meeting request - event_id={event_id}, mode={mode}"
-        )
+        logger.info("D-Bus: approve_meeting request - event_id=%s, mode=%s", event_id, mode)
         if not self._scheduler:
             logger.error("D-Bus: approve_meeting failed - scheduler not running")
             return {"success": False, "error": "Scheduler not running"}
 
         success = await self._scheduler.approve_meeting(event_id, mode)
-        logger.info(f"D-Bus: approve_meeting result - success={success}")
+        logger.info("D-Bus: approve_meeting result - success=%s", success)
         return {"success": success, "event_id": event_id, "mode": mode}
 
     async def _handle_unapprove_meeting(self, event_id: str) -> dict:
         """Handle D-Bus request to un-approve a meeting (change to skipped)."""
-        logger.info(f"D-Bus: unapprove_meeting request - event_id={event_id}")
+        logger.info("D-Bus: unapprove_meeting request - event_id=%s", event_id)
         if not self._scheduler:
             logger.error("D-Bus: unapprove_meeting failed - scheduler not running")
             return {"success": False, "error": "Scheduler not running"}
 
         success = await self._scheduler.unapprove_meeting(event_id)
-        logger.info(f"D-Bus: unapprove_meeting result - success={success}")
+        logger.info("D-Bus: unapprove_meeting result - success=%s", success)
         return {"success": success, "event_id": event_id}
 
     async def _handle_set_meeting_mode(self, event_id: str, mode: str) -> dict:
@@ -276,25 +276,20 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             video_enabled: If True, show full AI video overlay. If False, show black screen.
         """
         logger.info(
-            f"D-Bus: join_meeting request - URL: {meet_url}, title: {title}, "
-            f"mode: {mode}, video_enabled: {video_enabled}"
+            "D-Bus: join_meeting request - URL: %s, title: %s, mode: %s, video_enabled: %s",
+            meet_url,
+            title,
+            mode,
+            video_enabled,
         )
         if not self._scheduler:
             logger.error("D-Bus: join_meeting failed - scheduler not running")
             return {"success": False, "error": "Scheduler not running"}
 
-        # Spawn the join operation in the background so we can return immediately
-        async def _do_join():
-            try:
-                success = await self._scheduler.join_meeting_url(
-                    meet_url, title, mode, video_enabled=video_enabled
-                )
-                logger.info(f"D-Bus: join_meeting completed - success: {success}")
-            except Exception as e:
-                logger.error(f"D-Bus: join_meeting failed - {e}")
-
-        # Start the background task
-        asyncio.create_task(_do_join())
+        # Spawn the join operation in the background so we can return immediately; keep a reference until done
+        task = asyncio.create_task(self._join_in_background(self._scheduler, meet_url, title, mode, video_enabled))
+        self._join_tasks.add(task)
+        task.add_done_callback(self._join_tasks.discard)
 
         # Return immediately - the UI should poll GetStatus to see the meeting
         return {
@@ -307,9 +302,20 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             "video_enabled": video_enabled,
         }
 
+    @staticmethod
+    async def _join_in_background(
+        scheduler: MeetingScheduler, meet_url: str, title: str, mode: str, video_enabled: bool
+    ) -> None:
+        """Join a meeting by URL, logging the outcome (runs as a background task)."""
+        try:
+            success = await scheduler.join_meeting_url(meet_url, title, mode, video_enabled=video_enabled)
+            logger.info("D-Bus: join_meeting completed - success: %s", success)
+        except RECOVERABLE_ERRORS as e:
+            logger.error("D-Bus: join_meeting failed - %s", e)
+
     async def _handle_leave_meeting(self, session_id: str = "") -> dict:
         """Handle D-Bus request to leave the current meeting."""
-        logger.info(f"D-Bus: leave_meeting request (session_id={session_id})")
+        logger.info("D-Bus: leave_meeting request (session_id=%s)", session_id)
 
         if not self._scheduler or not self._scheduler.notes_bot:
             return {"success": False, "error": "No active meeting"}
@@ -318,8 +324,8 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             result = await self._scheduler.notes_bot.leave_meeting()
             logger.info("D-Bus: leave_meeting completed - success: True")
             return {"success": True, "result": result}
-        except Exception as e:
-            logger.error(f"D-Bus: leave_meeting failed - {e}")
+        except RECOVERABLE_ERRORS as e:
+            logger.error("D-Bus: leave_meeting failed - %s", e)
             return {"success": False, "error": str(e)}
 
     async def _handle_list_calendars(self) -> dict:
@@ -356,18 +362,14 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                     {
                         "speaker": entry.speaker,
                         "text": entry.text,
-                        "timestamp": (
-                            entry.timestamp.isoformat() if entry.timestamp else None
-                        ),
+                        "timestamp": (entry.timestamp.isoformat() if entry.timestamp else None),
                     }
                 )
 
         # Also get recent captions from DB if we have a meeting ID
         if bot.db and bot.state and bot.state.meeting_id:
             try:
-                db_entries = await bot.db.get_transcript_entries(
-                    bot.state.meeting_id, limit=limit
-                )
+                db_entries = await bot.db.get_transcript_entries(bot.state.meeting_id, limit=limit)
                 # Prepend DB entries (older) before buffer entries (newer)
                 db_captions = [
                     {
@@ -382,8 +384,8 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                 for c in db_captions:
                     if c["timestamp"] not in seen_timestamps:
                         captions.insert(0, c)
-            except Exception as e:
-                logger.warning(f"Failed to get DB captions: {e}")
+            except RECOVERABLE_ERRORS as e:
+                logger.warning("Failed to get DB captions: %s", e)
 
         # Sort by timestamp and limit
         captions.sort(key=lambda x: x.get("timestamp") or "")
@@ -406,8 +408,8 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         participants = []
 
         # Get participants from browser controller if available
-        if bot._controller and bot._controller.state:
-            participants = bot._controller.state.participants or []
+        if bot.controller and bot.controller.state:
+            participants = bot.controller.state.participants or []
 
         return {
             "participants": participants,
@@ -431,12 +433,8 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                         {
                             "id": row.get("id"),
                             "title": row.get("title", "Untitled"),
-                            "date": row.get(
-                                "actual_start", row.get("scheduled_start", "")
-                            ),
-                            "duration": self._calculate_duration(
-                                row.get("actual_start"), row.get("actual_end")
-                            ),
+                            "date": row.get("actual_start", row.get("scheduled_start", "")),
+                            "duration": self._calculate_duration(row.get("actual_start"), row.get("actual_end")),
                             "transcriptCount": row.get("transcript_count", 0),
                             "status": row.get("status", "completed"),
                             "botMode": row.get("bot_mode", "notes"),
@@ -444,15 +442,15 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                             "organizer": row.get("organizer", ""),
                         }
                     )
-        except Exception as e:
-            logger.error(f"Failed to get meeting history: {e}")
+        except RECOVERABLE_ERRORS as e:
+            logger.error("Failed to get meeting history: %s", e)
 
         return {
             "meetings": meetings,
             "count": len(meetings),
         }
 
-    def _calculate_duration(self, start: str, end: str) -> float:
+    def _calculate_duration(self, start: str | None, end: str | None) -> float:
         """Calculate duration in minutes between two ISO timestamps."""
         if not start or not end:
             return 0.0
@@ -460,59 +458,60 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             start_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
             end_dt = datetime.fromisoformat(end.replace("Z", "+00:00"))
             return (end_dt - start_dt).total_seconds() / 60.0
-        except Exception:
+        except (ValueError, TypeError, AttributeError):
             return 0.0
 
     async def _handle_mute_audio(self, session_id: str = "") -> dict:
         """Handle D-Bus request to mute meeting audio (route to null sink)."""
-        logger.info(f"D-Bus: mute_audio request (session_id={session_id})")
+        logger.info("D-Bus: mute_audio request (session_id=%s)", session_id)
 
         if not self._scheduler or not self._scheduler.notes_bot:
             return {"success": False, "error": "No active meeting"}
 
         bot = self._scheduler.notes_bot
-        if not bot._controller:
+        if not bot.controller:
             return {"success": False, "error": "No browser controller"}
 
         try:
-            success = bot._controller.mute_audio()
+            success = bot.controller.mute_audio()
             return {"success": success, "muted": success}
-        except Exception as e:
-            logger.error(f"Failed to mute audio: {e}")
+        except RECOVERABLE_ERRORS as e:
+            logger.error("Failed to mute audio: %s", e)
             return {"success": False, "error": str(e)}
 
     async def _handle_unmute_audio(self, session_id: str = "") -> dict:
         """Handle D-Bus request to unmute meeting audio (route to default output)."""
-        logger.info(f"D-Bus: unmute_audio request (session_id={session_id})")
+        logger.info("D-Bus: unmute_audio request (session_id=%s)", session_id)
 
         if not self._scheduler or not self._scheduler.notes_bot:
             return {"success": False, "error": "No active meeting"}
 
         bot = self._scheduler.notes_bot
-        if not bot._controller:
+        if not bot.controller:
             return {"success": False, "error": "No browser controller"}
 
         try:
-            success = bot._controller.unmute_audio()
+            success = bot.controller.unmute_audio()
             return {"success": success, "muted": not success}
-        except Exception as e:
-            logger.error(f"Failed to unmute audio: {e}")
+        except RECOVERABLE_ERRORS as e:
+            logger.error("Failed to unmute audio: %s", e)
             return {"success": False, "error": str(e)}
 
     async def _handle_get_audio_state(self, session_id: str = "") -> dict:
         """Handle D-Bus request to get current audio mute state."""
+        logger.debug("D-Bus: get_audio_state request (session_id=%s)", session_id)
         if not self._scheduler or not self._scheduler.notes_bot:
             return {"muted": True, "has_meeting": False}
 
         bot = self._scheduler.notes_bot
-        if not bot._controller:
+        if not bot.controller:
             return {"muted": True, "has_meeting": False}
 
         try:
-            is_muted = bot._controller.is_audio_muted()
+            is_muted = bot.controller.is_audio_muted()
             return {"muted": is_muted, "has_meeting": True}
-        except Exception as e:
-            logger.debug(f"Failed to get audio state: {e}")
+        except RECOVERABLE_ERRORS as e:
+            logger.debug("Failed to get audio state: %s", e)
             return {"muted": True, "has_meeting": True, "error": str(e)}
 
     async def _handle_write_state(self) -> dict:
@@ -520,7 +519,7 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         try:
             await self._write_state()
             return {"success": True, "file": str(MEET_STATE_FILE)}
-        except Exception as e:
+        except RECOVERABLE_ERRORS as e:
             return {"success": False, "error": str(e)}
 
     async def _build_meet_state(self, status: dict, calendars: list) -> dict:
@@ -560,12 +559,9 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                 }
                 for m in status.get("current_meetings", [])
             ],
-            "monitoredCalendars": [
-                {"id": c.calendar_id, "name": c.name, "enabled": c.enabled}
-                for c in calendars
-            ],
+            "monitoredCalendars": [{"id": c.calendar_id, "name": c.name, "enabled": c.enabled} for c in calendars],
             "lastPoll": status.get("last_poll"),
-            "updated_at": datetime.now().isoformat(),
+            "updated_at": _local_now().isoformat(),
         }
 
         self._add_countdown(meet_state)
@@ -592,9 +588,7 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             if not start_str:
                 return
             start_time = datetime.fromisoformat(start_str.replace("Z", "+00:00"))
-            now = (
-                datetime.now(start_time.tzinfo) if start_time.tzinfo else datetime.now()
-            )
+            now = datetime.now(start_time.tzinfo) if start_time.tzinfo else _local_now()
             total_seconds = int((start_time - now).total_seconds())
             meet_state["countdownSeconds"] = max(0, total_seconds)
 
@@ -612,10 +606,10 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                 days = total_seconds // 86400
                 hours = (total_seconds % 86400) // 3600
                 meet_state["countdown"] = f"{days}d {hours}h"
-        except Exception as exc:
+        except (ValueError, TypeError, AttributeError, OverflowError) as exc:
             logger.debug("Suppressed error: %s", exc)
 
-    async def _handle_get_state(self, **kwargs) -> dict:
+    async def _handle_get_state(self, **_kwargs) -> dict:
         """Get full meet state for UI.
 
         Returns the complete meeting state including upcoming meetings,
@@ -631,8 +625,8 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             meet_state = await self._build_meet_state(status, calendars)
             return {"success": True, "state": meet_state}
 
-        except Exception as e:
-            logger.error(f"Failed to get meet state: {e}")
+        except RECOVERABLE_ERRORS as e:
+            logger.error("Failed to get meet state: %s", e)
             return {"success": False, "error": str(e)}
 
     # ==================== Sleep/Wake Handling ====================
@@ -648,28 +642,24 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             # 1. Re-poll calendars to get fresh meeting data
             if self._scheduler:
                 logger.info("Re-polling calendars after wake...")
-                await self._scheduler._poll_calendars()
+                await self._scheduler.poll_calendars()
 
                 status = await self._scheduler.get_status()
-                logger.info(
-                    f"After wake: {status.get('upcoming_count', 0)} upcoming meetings"
-                )
-                print(
-                    f"   📅 Refreshed: {status.get('upcoming_count', 0)} upcoming meetings"
-                )
+                logger.info("After wake: %s upcoming meetings", status.get("upcoming_count", 0))
+                print(f"   📅 Refreshed: {status.get('upcoming_count', 0)} upcoming meetings")
 
             # 2. Check if we were in a meeting that may have ended during sleep
             if self._scheduler and self._scheduler.notes_bot:
                 bot = self._scheduler.notes_bot
-                if bot._controller and bot._controller.is_browser_closed():
+                if bot.controller and bot.controller.is_browser_closed():
                     logger.info("Browser was closed during sleep, cleaning up...")
-                    await bot._cleanup_stale_meeting()
+                    await bot.cleanup_stale_meeting()
                     print("   🧹 Cleaned up stale meeting state")
 
             print("   ✅ Wake handling complete\n")
 
-        except Exception as e:
-            logger.error(f"Error handling system wake: {e}")
+        except RECOVERABLE_ERRORS as e:
+            logger.error("Error handling system wake: %s", e)
             print(f"   ⚠️  Wake handling error: {e}\n")
 
     # ==================== Daemon Lifecycle ====================
@@ -679,8 +669,6 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
     async def startup(self):
         """Initialize daemon resources."""
         await super().startup()
-
-        from tool_modules.aa_meet_bot.src.meeting_scheduler import init_scheduler
 
         print("=" * 60)
         print("🎥 Google Meet Bot Daemon")
@@ -697,9 +685,9 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         try:
             self._scheduler = await init_scheduler()
             print("✅ Meeting scheduler initialized")
-        except Exception as e:
+        except RECOVERABLE_ERRORS as e:
             print(f"❌ Failed to initialize scheduler: {e}")
-            logger.error(f"Initialization error: {e}")
+            logger.error("Initialization error: %s", e)
             raise
 
         # List monitored calendars
@@ -764,17 +752,28 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             try:
                 await self._write_state()
                 await asyncio.sleep(10)  # Write every 10 seconds
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"State writer error: {e}")
+            except RECOVERABLE_ERRORS as e:
+                logger.error("State writer error: %s", e)
                 await asyncio.sleep(10)
+
+    @staticmethod
+    def _write_state_file(meet_state: dict) -> None:
+        """Write the meet state to MEET_STATE_FILE atomically (temp file, then rename)."""
+        MEET_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temp_fd, temp_path = tempfile.mkstemp(suffix=".tmp", prefix="meet_state_", dir=MEET_STATE_FILE.parent)
+        try:
+            with os.fdopen(temp_fd, "w") as f:
+                json.dump(meet_state, f, indent=2, default=str)
+            Path(temp_path).replace(MEET_STATE_FILE)
+        except (OSError, TypeError, ValueError):
+            try:
+                Path(temp_path).unlink()
+            except OSError as exc:
+                logger.debug("OS operation failed: %s", exc)
+            raise
 
     async def _write_state(self):
         """Write current meet state to meet_state.json."""
-        import json
-        import tempfile
-
         if not self._scheduler:
             return
 
@@ -783,24 +782,11 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             calendars = await self._scheduler.list_calendars()
             meet_state = await self._build_meet_state(status, calendars)
 
-            # Write atomically
-            MEET_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            temp_fd, temp_path = tempfile.mkstemp(
-                suffix=".tmp", prefix="meet_state_", dir=MEET_STATE_FILE.parent
-            )
-            try:
-                with os.fdopen(temp_fd, "w") as f:
-                    json.dump(meet_state, f, indent=2, default=str)
-                Path(temp_path).replace(MEET_STATE_FILE)
-            except Exception:
-                try:
-                    Path(temp_path).unlink()
-                except OSError as exc:
-                    logger.debug("OS operation failed: %s", exc)
-                raise
+            # Write atomically, off the event loop
+            await asyncio.to_thread(self._write_state_file, meet_state)
 
-        except Exception as e:
-            logger.debug(f"Failed to write meet state: {e}")
+        except RECOVERABLE_ERRORS as e:
+            logger.debug("Failed to write meet state: %s", e)
 
     async def shutdown(self):
         """Clean up daemon resources."""
@@ -812,10 +798,8 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         # Stop state writer task
         if self._state_writer_task and not self._state_writer_task.done():
             self._state_writer_task.cancel()
-            try:
-                await self._state_writer_task
-            except asyncio.CancelledError:
-                pass
+            # gather re-raises a cancellation of the caller, unlike a swallowed CancelledError
+            await asyncio.gather(self._state_writer_task, return_exceptions=True)
 
         # Stop sleep monitor (from SleepWakeAwareDaemon mixin)
         try:
@@ -847,8 +831,6 @@ class MeetDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
 async def list_meetings():
     """List upcoming meetings without starting the daemon."""
-    from tool_modules.aa_meet_bot.src.meeting_scheduler import init_scheduler
-
     print("📅 Upcoming Meetings")
     print("=" * 60)
 
@@ -856,7 +838,7 @@ async def list_meetings():
         scheduler = await init_scheduler()
 
         # Trigger a poll
-        await scheduler._poll_calendars()
+        await scheduler.poll_calendars()
 
         status = await scheduler.get_status()
 
@@ -880,9 +862,9 @@ async def list_meetings():
             print(f"   Mode: {meeting['bot_mode']}")
             print()
 
-    except Exception as e:
+    except RECOVERABLE_ERRORS as e:
         print(f"❌ Error: {e}")
-        logger.error(f"Failed to list meetings: {e}")
+        logger.error("Failed to list meetings: %s", e)
 
 
 if __name__ == "__main__":

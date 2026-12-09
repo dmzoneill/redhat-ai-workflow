@@ -282,7 +282,7 @@ class MeetingScheduler:
         # Do initial poll before starting background loop
         # This ensures we have meeting data immediately on startup
         try:
-            await self._poll_calendars()
+            await self.poll_calendars()
         except RECOVERABLE_ERRORS as e:
             logger.warning("Initial calendar poll failed: %s", e, exc_info=True)
 
@@ -343,7 +343,7 @@ class MeetingScheduler:
         """Main polling loop for calendar updates."""
         while self.state.running:
             try:
-                await self._poll_calendars()
+                await self.poll_calendars()
             except RECOVERABLE_ERRORS as e:
                 logger.exception("Poll loop error")
                 self.state.errors.append(str(e))
@@ -363,7 +363,7 @@ class MeetingScheduler:
 
             await asyncio.sleep(30)  # Check every 30 seconds
 
-    async def _poll_calendars(self) -> None:
+    async def poll_calendars(self) -> None:
         """Poll all monitored calendars for upcoming meetings."""
         if not self.db:
             return
@@ -670,7 +670,7 @@ class MeetingScheduler:
         logger.info("Added calendar: %s", name or calendar_id)
 
         # Trigger immediate poll
-        await self._poll_calendars()
+        await self.poll_calendars()
 
         return True
 
