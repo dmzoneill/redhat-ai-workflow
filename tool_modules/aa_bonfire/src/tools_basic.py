@@ -161,7 +161,8 @@ async def _check_aa_image_exists(template_ref: str, image_base: str) -> str | No
     repository = "aap-aa-tenant/aap-aa-main/automation-analytics-backend-main"
     image_ref = f"docker://quay.io/redhat-user-workloads/{repository}:{template_ref}"
 
-    logger.info("Checking if image exists: %s", image_ref)
+    # The image reference includes the commit id. Log the check, not the reference.
+    logger.info("Checking whether the Konflux image exists in Quay")
 
     check_success, check_output = await run_cmd(
         ["skopeo", "inspect", "--raw", image_ref],

@@ -17,7 +17,7 @@ def test_message_keys_cannot_pollute_step_objects():
         pytest.skip("node is required to run the skill step tests")
 
     result = subprocess.run(
-        [node, "--experimental-strip-types", "--test", str(STEP_TEST)],
+        [node, "--experimental-strip-types", str(STEP_TEST)],
         cwd=ROOT,
         capture_output=True,
         text=True,

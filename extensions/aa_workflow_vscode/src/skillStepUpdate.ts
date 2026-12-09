@@ -10,11 +10,7 @@
 export const MAX_STEPS = 1000;
 
 export type StepStatus =
-  | "pending"
-  | "running"
-  | "completed"
-  | "failed"
-  | "skipped";
+  "pending" | "running" | "completed" | "failed" | "skipped";
 
 export interface MutableStep {
   status: StepStatus;

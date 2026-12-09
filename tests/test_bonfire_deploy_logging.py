@@ -73,10 +73,10 @@ async def test_deploy_aa_log_omits_sensitive_command(caplog, monkeypatch):
     """AA deploy logs the namespace and leaves the command out of the log."""
     _stub_deploy(monkeypatch, tools_basic)
 
-    async def _image_ok(*_args, **_kwargs):
-        return None
+    async def _run_cmd(*_args, **_kwargs):
+        return True, "{}"
 
-    monkeypatch.setattr(tools_basic, "_check_aa_image_exists", _image_ok)
+    monkeypatch.setattr(tools_basic, "run_cmd", _run_cmd)
 
     with caplog.at_level(logging.INFO):
         result = await tools_basic.bonfire_deploy_aa_impl(
@@ -91,6 +91,7 @@ async def test_deploy_aa_log_omits_sensitive_command(caplog, monkeypatch):
     _assert_secrets_hidden(logged)
     assert SECRET_DIGEST not in logged
     assert SECRET_TEMPLATE not in logged
+    assert "quay.io" not in logged
     assert "IMAGE_TAG" not in logged
     assert SECRET_KUBECONFIG in result[0].text
 
