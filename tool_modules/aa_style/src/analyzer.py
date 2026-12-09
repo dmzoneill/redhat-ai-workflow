@@ -266,21 +266,33 @@ class StyleAnalyzer:
         "wait",
     ]
 
-    # Emoji regex
+    # Disjoint emoji, dingbat, and symbol ranges. Overlapping dingbat spans
+    # are merged into U+2700–U+27BF. The old U+24C2–U+1F251 span is replaced by
+    # the narrow blocks below so U+FFFD and CJK ideographs are not matched.
+    # Supplementary blocks are separate classes so they are not read as
+    # overlapping U+FFFD spans. U+1F170–U+1F251 is split around the flag block.
     EMOJI_PATTERN = re.compile(
         "["
-        "\U0001f600-\U0001f64f"  # emoticons
-        "\U0001f300-\U0001f5ff"  # symbols & pictographs
-        "\U0001f680-\U0001f6ff"  # transport & map
-        "\U0001f1e0-\U0001f1ff"  # flags
-        "\U00002702-\U000027b0"
-        "\U000024c2-\U0001f251"
-        "\U0001f900-\U0001f9ff"  # supplemental symbols
-        "\U0001fa00-\U0001fa6f"  # chess symbols
-        "\U0001fa70-\U0001faff"  # symbols extended-A
-        "\U00002600-\U000026ff"  # misc symbols
-        "\U00002700-\U000027bf"  # dingbats
+        "\u24c2"  # circled M
+        "\u25aa-\u25fe"  # geometric shapes
+        "\u2600-\u26ff"  # misc symbols
+        "\u2700-\u27bf"  # dingbats
+        "\u2934-\u2935"  # arrowheads
+        "\u2b05-\u2b55"  # misc symbols and arrows
+        "\u3030"  # wavy dash
+        "\u303d"  # part alternation mark
+        "\u3297"  # circled ideograph congratulation
+        "\u3299"  # circled ideograph secret
         "]"
+        "|[\U0001f004]"  # mahjong tile
+        "|[\U0001f0cf]"  # playing card joker
+        "|[\U0001f170-\U0001f1df]"  # enclosed alphanumeric, below flags
+        "|[\U0001f1e0-\U0001f1ff]"  # flags
+        "|[\U0001f200-\U0001f251]"  # enclosed ideographic, above flags
+        "|[\U0001f300-\U0001f5ff]"  # symbols & pictographs
+        "|[\U0001f600-\U0001f64f]"  # emoticons
+        "|[\U0001f680-\U0001f6ff]"  # transport & map
+        "|[\U0001f900-\U0001faff]"  # supplemental symbols, chess, extended-A
     )
 
     def __init__(self):
