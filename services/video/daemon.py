@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Video Generator Daemon
 
@@ -69,16 +68,47 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Optional
+from typing import Any, TypeVar, Unpack
 
 from scripts.common.video_device import cleanup_device, setup_v4l2_device
 from services.base.daemon import BaseDaemon
 from services.base.dbus import DaemonDBusBase, get_client
-from services.base.sleep_wake import SleepWakeAwareDaemon
+from services.base.sleep_wake import CALLBACK_ERRORS, SleepWakeAwareDaemon
+from services.video.renderer import DaemonRenderer
+from services.video.slack_lookup import SlackAttendeeResolver
+from services.video.state import RenderState, StartVideoRequest, StreamState, VideoFormat, VideoOptions
+from tool_modules.aa_meet_bot.src.intel_streaming import IntelStreamingPipeline, MJPEGStreamServer, StreamConfig
+from tool_modules.aa_meet_bot.src.video_generator import Attendee, VideoConfig
 
 logger = logging.getLogger(__name__)
+
+# Failures the daemon logs and survives: I/O, bad data, runtime state errors, timeouts and D-Bus errors.
+VIDEO_ERRORS = CALLBACK_ERRORS
+
+RequestT = TypeVar("RequestT")
+
+
+def wire_handler(
+    request_type: Callable[..., RequestT], handler: Callable[[RequestT], Awaitable[dict]]
+) -> Callable[..., Awaitable[dict]]:
+    """Adapt a D-Bus call (a positional list or a keyword dict) to a handler that takes one typed request."""
+
+    async def call(*args, **kwargs) -> dict:
+        return await handler(request_type(*args, **kwargs))
+
+    return call
+
+
+def _set_flip_env(flip: bool) -> None:
+    """Tell the renderer about horizontal flip through the environment."""
+    if flip:
+        os.environ["FLIP"] = "1"
+    else:
+        os.environ.pop("FLIP", None)
 
 
 class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
@@ -93,56 +123,21 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
     object_path = "/com/aiworkflow/BotVideo"
     interface_name = "com.aiworkflow.BotVideo"
 
-    def __init__(
-        self,
-        verbose: bool = False,
-        enable_dbus: bool = True,
-        create_device: bool = False,
-        default_flip: bool = False,
-        test_mode: bool = False,
-    ):
+    def __init__(self, verbose: bool = False, enable_dbus: bool = True, **options: Unpack[VideoOptions]):
         BaseDaemon.__init__(self, verbose=verbose, enable_dbus=enable_dbus)
         DaemonDBusBase.__init__(self)
         SleepWakeAwareDaemon.__init__(self)
         self.is_running = False  # Set to True in startup()
-        self.create_device = create_device  # If True, daemon creates v4l2 device
-        self.default_flip = default_flip
-        self.test_mode = test_mode  # If True, use default mic/speakers
+        self.create_device = options.get("create_device", False)  # If True, daemon creates v4l2 device
+        self.default_flip = options.get("default_flip", False)
+        self.test_mode = options.get("test_mode", False)  # If True, use default mic/speakers
 
-        # Rendering state
-        self._status = "idle"  # idle, rendering, error
-        self._current_device: Optional[str] = None
-        self._audio_input: Optional[str] = None  # Sink monitor for waveform
-        self._audio_output: Optional[str] = None  # Source for TTS output
-        self._flip = default_flip
-        self._width = 1920
-        self._height = 1080
-        self._frame_rate = 0.0
-        self._frames_rendered = 0
-        self._render_start_time: Optional[float] = None
-
-        # Streaming state (WebRTC/MJPEG preview)
-        self._streaming_mode: Optional[str] = None  # 'webrtc', 'mjpeg', None
-        self._streaming_port: int = 8765
-        self._streaming_pipeline = None
-
-        # Renderer instance
-        self._renderer = None
-        self._render_task: Optional[asyncio.Task] = None
-
-        # Attendees data
-        self._attendees: list[dict] = []
-
-        # Slack D-Bus client for photo lookups
-        self._slack_client = None
-        self._slack_cache: dict[str, dict] = {}  # name -> {slack_id, photo_path}
-        self._max_slack_cache_size = 200  # Prevent unbounded memory growth
-
-        # Video mode: "black" (idle/disabled), "full" (AI overlay), None (stopped)
-        self._video_mode: Optional[str] = None
+        self._state = RenderState(format=VideoFormat(flip=self.default_flip))
+        self._stream = StreamState()  # WebRTC/MJPEG preview
+        self._slack = SlackAttendeeResolver()  # Slack D-Bus photo lookups
 
         # Register D-Bus method handlers
-        self.register_handler("start_video", self._handle_start_video)
+        self.register_handler("start_video", wire_handler(StartVideoRequest, self._handle_start_video))
         self.register_handler("start_black_screen", self._handle_start_black_screen)
         self.register_handler("switch_to_full_video", self._handle_switch_to_full_video)
         self.register_handler("toggle_video", self._handle_toggle_video)
@@ -159,99 +154,95 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
     # D-Bus Method Handlers
     # =========================================================================
 
-    async def _handle_start_video(
-        self,
-        device: str,
-        audio_input: str = "",
-        audio_output: str = "",
-        width: int = 1920,
-        height: int = 1080,
-        flip: bool = False,
-        sink_input_index: int = -1,
-    ) -> dict:
+    def _route_audio(self, audio_input: str, audio_output: str, sink_input_index: int) -> None:
+        """Choose the audio source for the waveform and the source for TTS output."""
+        state = self._state
+        # Store sink_input_index for monitor-stream capture
+        state.audio.sink_input_index = sink_input_index if sink_input_index >= 0 else None
+
+        # Handle audio input (for waveform visualization)
+        if audio_input == "default" or (self.test_mode and not audio_input):
+            # Test mode: use default microphone (direct source capture)
+            state.audio.input = self._get_default_audio_source()
+            state.audio.sink_input_index = None  # Don't use monitor-stream in test mode
+            logger.info("Using default audio input: %s", state.audio.input)
+        elif audio_input:
+            # Production mode: audio_input is for logging, actual capture via sink_input_index
+            state.audio.input = audio_input
+        else:
+            state.audio.input = None
+
+        # Handle audio output (for TTS)
+        if audio_output == "default" or (self.test_mode and not audio_output):
+            # Test mode: use default speakers (no special routing)
+            state.audio.output = None
+            logger.info("Using default audio output (speakers)")
+        elif audio_output:
+            # Production mode: use source from meet_daemon
+            state.audio.output = audio_output
+        else:
+            state.audio.output = None
+
+    async def _handle_start_video(self, request: StartVideoRequest) -> dict:
         """
         Start video rendering to the specified device.
 
         Called by meet_daemon when a meeting starts, or directly for testing.
 
         Args:
-            device: v4l2loopback device path (e.g., /dev/video10)
-            audio_input: PulseAudio source for waveform visualization
-                        For test mode: "default" uses physical mic
-                        For production with sink_input_index: just for logging
-            audio_output: PulseAudio source for TTS audio output
-                         (e.g., "meet_bot_abc123_mic" or "" for test mode)
-            width: Video width (default 1920)
-            height: Video height (default 1080)
-            flip: Enable horizontal flip for Google Meet mirror compensation
-            sink_input_index: If >= 0, use parec --monitor-stream to capture
-                             directly from this sink-input. This bypasses broken
-                             null-sink monitors in PipeWire. Use -1 to disable.
+            request: The ``start_video`` arguments:
+                device: v4l2loopback device path (e.g., /dev/video10)
+                audio_input: PulseAudio source for waveform visualization.
+                    For test mode "default" uses the physical mic; in production with
+                    sink_input_index it is just for logging.
+                audio_output: PulseAudio source for TTS audio output
+                    (e.g., "meet_bot_abc123_mic" or "" for test mode)
+                width, height: Video size (default 1920x1080)
+                flip: Enable horizontal flip for Google Meet mirror compensation
+                sink_input_index: If >= 0, use parec --monitor-stream to capture directly from this
+                    sink-input. This bypasses broken null-sink monitors in PipeWire. Use -1 to disable.
         """
-        if self._status == "rendering":
+        state = self._state
+        if state.job.status == "rendering":
             return {"success": False, "error": "Already rendering"}
 
         try:
-            self._current_device = device
-            self._width = width
-            self._height = height
-            self._flip = flip
-            self._frames_rendered = 0
-            self._render_start_time = time.time()
+            state.job.device = request.device
+            state.format.width = request.width
+            state.format.height = request.height
+            state.format.flip = request.flip
+            state.stats.frames_rendered = 0
+            state.stats.start_time = time.time()
 
-            # Store sink_input_index for monitor-stream capture
-            self._sink_input_index = sink_input_index if sink_input_index >= 0 else None
-
-            # Handle audio input (for waveform visualization)
-            if audio_input == "default" or (self.test_mode and not audio_input):
-                # Test mode: use default microphone (direct source capture)
-                self._audio_input = self._get_default_audio_source()
-                self._sink_input_index = None  # Don't use monitor-stream in test mode
-                logger.info(f"Using default audio input: {self._audio_input}")
-            elif audio_input:
-                # Production mode: audio_input is for logging, actual capture via sink_input_index
-                self._audio_input = audio_input
-            else:
-                self._audio_input = None
-
-            # Handle audio output (for TTS)
-            if audio_output == "default" or (self.test_mode and not audio_output):
-                # Test mode: use default speakers (no special routing)
-                self._audio_output = None
-                logger.info("Using default audio output (speakers)")
-            elif audio_output:
-                # Production mode: use source from meet_daemon
-                self._audio_output = audio_output
-            else:
-                self._audio_output = None
-
-            # Set flip environment variable for renderer
-            if flip:
-                os.environ["FLIP"] = "1"
-            else:
-                os.environ.pop("FLIP", None)
+            self._route_audio(request.audio_input, request.audio_output, request.sink_input_index)
+            _set_flip_env(request.flip)
 
             # Start rendering in background task
-            self._render_task = asyncio.create_task(self._render_loop())
-            self._status = "rendering"
+            state.job.task = asyncio.create_task(self._render_loop())
+            state.job.status = "rendering"
 
             # Emit signal
-            self.emit_event("RenderingStarted", device)
+            self.emit_event("RenderingStarted", request.device)
 
             logger.info(
-                f"Started video rendering to {device} ({width}x{height}, "
-                f"flip={flip}, audio_in={self._audio_input}, audio_out={self._audio_output})"
+                "Started video rendering to %s (%sx%s, flip=%s, audio_in=%s, audio_out=%s)",
+                request.device,
+                request.width,
+                request.height,
+                request.flip,
+                state.audio.input,
+                state.audio.output,
             )
             return {
                 "success": True,
-                "device": device,
-                "audio_input": self._audio_input,
-                "audio_output": self._audio_output,
+                "device": request.device,
+                "audio_input": state.audio.input,
+                "audio_output": state.audio.output,
             }
 
-        except Exception as e:
-            self._status = "error"
-            logger.error(f"Failed to start video: {e}")
+        except VIDEO_ERRORS as e:
+            state.job.status = "error"
+            logger.error("Failed to start video: %s", e)
             return {"success": False, "error": str(e)}
 
     async def _handle_start_black_screen(
@@ -279,38 +270,34 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         Returns:
             dict with success status and device info
         """
-        if self._status == "rendering":
+        state = self._state
+        if state.job.status == "rendering":
             # If already rendering, check if we need to switch modes
-            if self._video_mode == "black":
+            if state.job.video_mode == "black":
                 return {
                     "success": True,
                     "message": "Already rendering black screen",
                     "device": device,
                 }
-            else:
-                # Stop current rendering first
-                await self._handle_stop_video()
+            # Stop current rendering first
+            await self._handle_stop_video()
 
         try:
-            self._current_device = device
-            self._width = width
-            self._height = height
-            self._video_mode = "black"
-            self._frames_rendered = 0
-            self._render_start_time = time.time()
+            state.job.device = device
+            state.format.width = width
+            state.format.height = height
+            state.job.video_mode = "black"
+            state.stats.frames_rendered = 0
+            state.stats.start_time = time.time()
 
-            # Start the unified render loop (renderer will check _video_mode)
-            # Using _render_loop which creates RealtimeVideoRenderer
-            # The renderer will render black frames when _video_mode == "black"
-            self._render_task = asyncio.create_task(self._render_loop())
-            self._status = "rendering"
+            # Start the unified render loop (the renderer renders black frames while the video mode is "black")
+            state.job.task = asyncio.create_task(self._render_loop())
+            state.job.status = "rendering"
 
             # Emit signals
             self.emit_event("RenderingStarted", device)
 
-            logger.info(
-                f"Started rendering to {device} ({width}x{height}) in black mode"
-            )
+            logger.info("Started rendering to %s (%sx%s) in black mode", device, width, height)
             return {
                 "success": True,
                 "device": device,
@@ -319,9 +306,9 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
                 "height": height,
             }
 
-        except Exception as e:
-            self._status = "error"
-            logger.error(f"Failed to start black screen: {e}")
+        except VIDEO_ERRORS as e:
+            state.job.status = "error"
+            logger.error("Failed to start black screen: %s", e)
             return {"success": False, "error": str(e)}
 
     async def _handle_switch_to_full_video(
@@ -350,66 +337,46 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         Returns:
             dict with success status
         """
-        if self._status != "rendering":
+        state = self._state
+        if state.job.status != "rendering":
             return {
                 "success": False,
                 "error": "Not currently rendering. Call start_black_screen first.",
             }
 
-        if self._video_mode == "full":
+        if state.job.video_mode == "full":
             # Already in full mode - just update audio source if needed
             return await self._handle_update_audio_source(sink_input_index)
 
         try:
-            device = self._current_device
+            device = state.job.device
 
             # Update audio settings
-            self._flip = flip
-            self._sink_input_index = sink_input_index if sink_input_index >= 0 else None
+            state.format.flip = flip
+            self._route_audio(audio_input, audio_output, sink_input_index)
+            _set_flip_env(flip)
 
-            if audio_input == "default" or (self.test_mode and not audio_input):
-                self._audio_input = self._get_default_audio_source()
-                self._sink_input_index = None  # Don't use monitor-stream in test mode
-            elif audio_input:
-                self._audio_input = audio_input
-            else:
-                self._audio_input = None
-
-            if audio_output == "default" or (self.test_mode and not audio_output):
-                self._audio_output = None
-            elif audio_output:
-                self._audio_output = audio_output
-            else:
-                self._audio_output = None
-
-            # Set flip environment variable
-            if flip:
-                os.environ["FLIP"] = "1"
-            else:
-                os.environ.pop("FLIP", None)
-
-            # Just change the mode flag - the render loop will pick it up
-            # No need to cancel/restart the loop!
-            old_mode = self._video_mode
-            self._video_mode = "full"
+            # Just change the mode flag - the render loop will pick it up (no need to cancel/restart the loop)
+            old_mode = state.job.video_mode
+            state.job.video_mode = "full"
 
             # Also update the renderer's mode if it exists
-            if self._renderer and hasattr(self._renderer, "set_video_mode"):
-                self._renderer.set_video_mode("full")
+            if state.job.renderer:
+                state.job.renderer.set_video_mode("full")
 
-            logger.info(f"Switched video mode: {old_mode} -> full (no loop restart)")
+            logger.info("Switched video mode: %s -> full (no loop restart)", old_mode)
 
-            logger.info(f"Switched to full video mode on {device}")
+            logger.info("Switched to full video mode on %s", device)
             return {
                 "success": True,
                 "device": device,
                 "mode": "full",
-                "audio_input": self._audio_input,
+                "audio_input": state.audio.input,
             }
 
-        except Exception as e:
-            self._status = "error"
-            logger.error(f"Failed to switch to full video: {e}")
+        except VIDEO_ERRORS as e:
+            state.job.status = "error"
+            logger.error("Failed to switch to full video: %s", e)
             return {"success": False, "error": str(e)}
 
     async def _handle_toggle_video(self, enabled: bool = True) -> dict:
@@ -425,12 +392,13 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         Returns:
             dict with success status and current mode
         """
-        if self._status != "rendering":
+        state = self._state
+        if state.job.status != "rendering":
             return {"success": False, "error": "Not currently rendering"}
 
         new_mode = "full" if enabled else "black"
 
-        if self._video_mode == new_mode:
+        if state.job.video_mode == new_mode:
             return {
                 "success": True,
                 "mode": new_mode,
@@ -438,23 +406,23 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             }
 
         try:
-            old_mode = self._video_mode
-            self._video_mode = new_mode
+            old_mode = state.job.video_mode
+            state.job.video_mode = new_mode
 
             # Update the renderer's mode
-            if self._renderer and hasattr(self._renderer, "set_video_mode"):
-                self._renderer.set_video_mode(new_mode)
+            if state.job.renderer:
+                state.job.renderer.set_video_mode(new_mode)
 
-            logger.info(f"Toggled video: {old_mode} -> {new_mode}")
+            logger.info("Toggled video: %s -> %s", old_mode, new_mode)
             return {
                 "success": True,
-                "device": self._current_device,
+                "device": state.job.device,
                 "mode": new_mode,
                 "enabled": enabled,
             }
 
-        except Exception as e:
-            logger.error(f"Failed to toggle video: {e}")
+        except VIDEO_ERRORS as e:
+            logger.error("Failed to toggle video: %s", e)
             return {"success": False, "error": str(e)}
 
     async def _handle_update_audio_source(
@@ -474,102 +442,84 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         Returns:
             dict with success status
         """
-        if self._status != "rendering":
+        state = self._state
+        if state.job.status != "rendering":
             return {"success": False, "error": "Not currently rendering"}
 
-        if self._video_mode != "full":
+        if state.job.video_mode != "full":
             return {"success": False, "error": "Not in full video mode"}
 
         new_sink_input_index = sink_input_index if sink_input_index >= 0 else None
 
-        if new_sink_input_index == getattr(self, "_sink_input_index", None):
+        if new_sink_input_index == state.audio.sink_input_index:
             return {"success": True, "message": "Audio source unchanged"}
 
         try:
             logger.info(
-                "Updating audio source: sink_input_index "
-                f"{getattr(self, '_sink_input_index', None)} -> {new_sink_input_index}"
+                "Updating audio source: sink_input_index %s -> %s", state.audio.sink_input_index, new_sink_input_index
             )
-            self._sink_input_index = new_sink_input_index
+            state.audio.sink_input_index = new_sink_input_index
 
-            # If we have a renderer, update its audio capture
-            if self._renderer:
-                # Stop existing audio capture
-                if (
-                    hasattr(self._renderer, "_audio_capture")
-                    and self._renderer._audio_capture
-                ):
-                    await self._renderer._audio_capture.stop()
-
-                # Update the sink_input_index and restart audio capture
-                self._renderer._sink_input_index = new_sink_input_index
-                if hasattr(self._renderer, "_start_audio_capture"):
-                    await self._renderer._start_audio_capture()
-                    logger.info(
-                        f"Audio capture restarted with sink_input_index={new_sink_input_index}"
-                    )
+            # If we have a renderer, restart its audio capture on the new sink-input
+            if state.job.renderer:
+                await state.job.renderer.restart_audio_capture(new_sink_input_index)
+                logger.info("Audio capture restarted with sink_input_index=%s", new_sink_input_index)
 
             return {
                 "success": True,
                 "sink_input_index": new_sink_input_index,
             }
 
-        except Exception as e:
-            logger.error(f"Failed to update audio source: {e}")
+        except VIDEO_ERRORS as e:
+            logger.error("Failed to update audio source: %s", e)
             return {"success": False, "error": str(e)}
 
-    def _get_default_audio_source(self) -> Optional[str]:
+    def _get_default_audio_source(self) -> str | None:
         """Get the default PulseAudio source (microphone) for test mode."""
-        import subprocess
-
         try:
             result = subprocess.run(
                 ["pactl", "get-default-source"],
                 capture_output=True,
                 text=True,
                 timeout=5,
+                check=False,
             )
             if result.returncode == 0:
                 return result.stdout.strip()
-        except Exception as e:
-            logger.warning(f"Failed to get default audio source: {e}")
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.warning("Failed to get default audio source: %s", e)
         return None
 
     async def _handle_stop_video(self) -> dict:
         """Stop video rendering and release all resources."""
-        if self._status != "rendering":
+        state = self._state
+        if state.job.status != "rendering":
             return {"success": True, "message": "Not rendering"}
 
         try:
             logger.info("Stopping video rendering...")
 
             # Cancel render task first
-            if self._render_task:
-                self._render_task.cancel()
-                try:
-                    await asyncio.wait_for(self._render_task, timeout=5.0)
-                except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
-                    logger.debug("Suppressed error: %s", exc)
-                self._render_task = None
+            if state.job.task:
+                state.job.task.cancel()
+                # Wait for the cancelled task without swallowing a cancellation of this handler
+                await asyncio.wait({state.job.task}, timeout=5.0)
+                state.job.task = None
 
-            # Clean up renderer - use async stop if available
-            if self._renderer:
+            # Clean up renderer
+            if state.job.renderer:
                 try:
-                    if hasattr(self._renderer, "stop_async"):
-                        await self._renderer.stop_async()
-                        logger.info("Renderer stopped (async)")
-                    else:
-                        self._renderer.stop()
-                        logger.info("Renderer stopped (sync)")
-                except Exception as e:
-                    logger.warning(f"Error stopping renderer: {e}")
-                self._renderer = None
+                    await state.job.renderer.stop_async()
+                    logger.info("Renderer stopped (async)")
+                except VIDEO_ERRORS as e:
+                    logger.warning("Error stopping renderer: %s", e)
+                state.job.renderer = None
 
             # Reset video mode
-            self._video_mode = "black"
-            self._status = "idle"
-            self._current_device = None
-            self._attendees = []
+            state.job.video_mode = "black"
+            state.job.status = "idle"
+            state.job.device = None
+            state.attendees = []
 
             # Emit signal
             self.emit_event("RenderingStopped", "")
@@ -577,8 +527,8 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             logger.info("Video rendering stopped - resources released")
             return {"success": True}
 
-        except Exception as e:
-            logger.error(f"Error stopping video: {e}")
+        except VIDEO_ERRORS as e:
+            logger.error("Error stopping video: %s", e)
             return {"success": False, "error": str(e)}
 
     async def _handle_update_attendees(self, attendees_json: str) -> dict:
@@ -591,24 +541,22 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             attendees_json: JSON array of attendee objects
                            [{"name": "John Doe", "avatar_url": "..."}, ...]
         """
+        state = self._state
         try:
             attendees = json.loads(attendees_json)
             if not isinstance(attendees, list):
                 return {"success": False, "error": "Expected JSON array"}
 
             # Enrich with Slack data (photo paths)
-            enriched_attendees = await self._enrich_attendees_with_slack(attendees)
-            self._attendees = enriched_attendees
+            enriched_attendees = await self._slack.enrich(attendees)
+            state.attendees = enriched_attendees
 
             photos_found = sum(1 for a in enriched_attendees if a.get("photo_path"))
-            logger.info(
-                f"Updated attendees: {len(enriched_attendees)} participants, "
-                f"{photos_found} with photos"
-            )
+            logger.info("Updated attendees: %s participants, %s with photos", len(enriched_attendees), photos_found)
 
             # If renderer is running, update it
-            if self._renderer and hasattr(self._renderer, "update_attendees"):
-                self._renderer.update_attendees(enriched_attendees)
+            if state.job.renderer:
+                state.job.renderer.update_attendees(enriched_attendees)
 
             return {
                 "success": True,
@@ -618,27 +566,23 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
         except json.JSONDecodeError as e:
             return {"success": False, "error": f"Invalid JSON: {e}"}
-        except Exception as e:
+        except VIDEO_ERRORS as e:
             return {"success": False, "error": str(e)}
 
     async def _handle_get_attendees(self) -> dict:
         """Get the current list of attendees."""
         return {
             "success": True,
-            "count": len(self._attendees),
-            "attendees": self._attendees,
+            "count": len(self._state.attendees),
+            "attendees": self._state.attendees,
         }
 
     async def _handle_set_flip(self, flip: bool) -> dict:
         """Set horizontal flip mode."""
-        self._flip = flip
+        self._state.format.flip = flip
+        _set_flip_env(flip)
 
-        if flip:
-            os.environ["FLIP"] = "1"
-        else:
-            os.environ.pop("FLIP", None)
-
-        logger.info(f"Set flip mode: {flip}")
+        logger.info("Set flip mode: %s", flip)
 
         # Note: If currently rendering, the flip change will take effect
         # on the next renderer initialization (requires restart)
@@ -646,30 +590,31 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
     async def _handle_get_render_stats(self) -> dict:
         """Get detailed rendering statistics."""
-        stats = {
-            "status": self._status,
-            "device": self._current_device,
-            "audio_input": self._audio_input,
-            "audio_output": self._audio_output,
-            "resolution": f"{self._width}x{self._height}",
-            "flip": self._flip,
-            "frames_rendered": self._frames_rendered,
-            "frame_rate": self._frame_rate,
-            "attendees_count": len(self._attendees),
-            "streaming_mode": self._streaming_mode,
-            "streaming_port": self._streaming_port if self._streaming_mode else None,
+        state = self._state
+        stats: dict[str, Any] = {
+            "status": state.job.status,
+            "device": state.job.device,
+            "audio_input": state.audio.input,
+            "audio_output": state.audio.output,
+            "resolution": f"{state.format.width}x{state.format.height}",
+            "flip": state.format.flip,
+            "frames_rendered": state.stats.frames_rendered,
+            "frame_rate": state.stats.frame_rate,
+            "attendees_count": len(state.attendees),
+            "streaming_mode": self._stream.mode,
+            "streaming_port": self._stream.port if self._stream.mode else None,
             "test_mode": self.test_mode,
         }
 
-        if self._render_start_time:
-            stats["render_duration"] = time.time() - self._render_start_time
+        if state.stats.start_time:
+            stats["render_duration"] = time.time() - state.stats.start_time
 
         # Add streaming stats if active
-        if self._streaming_pipeline:
+        pipeline = self._stream.pipeline
+        if isinstance(pipeline, IntelStreamingPipeline):  # the MJPEG server has no stats
             try:
-                streaming_stats = self._streaming_pipeline.get_stats()
-                stats["streaming"] = streaming_stats
-            except Exception as exc:
+                stats["streaming"] = pipeline.get_stats()
+            except VIDEO_ERRORS as exc:
                 logger.debug("Suppressed error: %s", exc)
 
         return stats
@@ -688,174 +633,63 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             mode: 'webrtc' or 'mjpeg'
             port: Signaling port (WebRTC) or HTTP port (MJPEG)
         """
-        if self._streaming_pipeline:
+        stream = self._stream
+        if stream.pipeline:
             return {"success": False, "error": "Streaming already active"}
 
         try:
-            from tool_modules.aa_meet_bot.src.intel_streaming import (
-                IntelStreamingPipeline,
-                MJPEGStreamServer,
-                StreamConfig,
-            )
-
-            self._streaming_mode = mode
-            self._streaming_port = port
+            stream.mode = mode
+            stream.port = port
 
             if mode == "webrtc":
                 config = StreamConfig(
-                    width=self._width,
-                    height=self._height,
+                    width=self._state.format.width,
+                    height=self._state.format.height,
                     framerate=30,
                     bitrate=4000,
                     encoder="va",
                     codec="h264",
                     signaling_port=port,
-                    flip=self._flip,
-                    v4l2_device=device or self._current_device,
+                    flip=self._state.format.flip,
+                    v4l2_device=device or self._state.job.device,
                 )
-                self._streaming_pipeline = IntelStreamingPipeline(config)
-                self._streaming_pipeline.start(mode="webrtc")
-                logger.info(f"Started WebRTC streaming on port {port}")
+                webrtc = IntelStreamingPipeline(config)
+                stream.pipeline = webrtc
+                webrtc.start(mode="webrtc")
+                logger.info("Started WebRTC streaming on port %s", port)
 
             elif mode == "mjpeg":
-                self._streaming_pipeline = MJPEGStreamServer(
-                    port=port,
-                    width=640,
-                    height=360,
-                )
-                await self._streaming_pipeline.start()
-                logger.info(f"Started MJPEG streaming on port {port}")
+                mjpeg = MJPEGStreamServer(port=port, width=640, height=360)
+                stream.pipeline = mjpeg
+                await mjpeg.start()
+                logger.info("Started MJPEG streaming on port %s", port)
 
             self.emit_event("StreamingStarted", f"{mode}:{port}")
             return {"success": True, "mode": mode, "port": port}
 
-        except Exception as e:
-            logger.error(f"Failed to start streaming: {e}")
-            self._streaming_mode = None
+        except VIDEO_ERRORS as e:
+            logger.error("Failed to start streaming: %s", e)
+            stream.mode = None
             return {"success": False, "error": str(e)}
 
     async def _handle_stop_streaming(self) -> dict:
         """Stop WebRTC or MJPEG streaming."""
-        if not self._streaming_pipeline:
+        stream = self._stream
+        if not stream.pipeline:
             return {"success": True, "message": "Not streaming"}
 
         try:
-            self._streaming_pipeline.stop()
-            self._streaming_pipeline = None
-            self._streaming_mode = None
+            stream.pipeline.stop()
+            stream.pipeline = None
+            stream.mode = None
 
             self.emit_event("StreamingStopped", "")
             logger.info("Stopped streaming")
             return {"success": True}
 
-        except Exception as e:
-            logger.error(f"Failed to stop streaming: {e}")
+        except VIDEO_ERRORS as e:
+            logger.error("Failed to stop streaming: %s", e)
             return {"success": False, "error": str(e)}
-
-    # =========================================================================
-    # Slack Integration
-    # =========================================================================
-
-    async def _get_slack_client(self):
-        """Get or create the Slack D-Bus client."""
-        if self._slack_client is None:
-            try:
-                from services.slack.dbus import SlackAgentClient
-
-                self._slack_client = SlackAgentClient()
-                await self._slack_client.connect()
-                logger.info("Connected to Slack D-Bus service")
-            except Exception as e:
-                logger.warning(f"Could not connect to Slack D-Bus: {e}")
-                self._slack_client = None
-        return self._slack_client
-
-    async def _resolve_attendee_slack_id(self, name: str) -> dict:
-        """
-        Resolve an attendee name to their Slack ID and photo path.
-
-        Uses fuzzy name matching against the Slack user cache.
-
-        Args:
-            name: Display name from Google Meet (e.g., "John Smith")
-
-        Returns:
-            Dict with slack_id, photo_path, and match_score (empty if not found)
-        """
-        # Check cache first
-        if name in self._slack_cache:
-            return self._slack_cache[name]
-
-        result = {"slack_id": "", "photo_path": "", "match_score": 0}
-
-        try:
-            client = await self._get_slack_client()
-            if not client:
-                return result
-
-            # Use fuzzy name matching (threshold 0.7 = 70% similarity)
-            lookup_result = await client.lookup_user_by_name(name, threshold=0.7)
-
-            if lookup_result.get("success") and lookup_result.get("users"):
-                # Take the best match
-                best_match = lookup_result["users"][0]
-                result = {
-                    "slack_id": best_match.get("user_id", ""),
-                    "photo_path": best_match.get("photo_path", ""),
-                    "match_score": best_match.get("match_score", 0),
-                    "display_name": best_match.get("display_name", ""),
-                    "real_name": best_match.get("real_name", ""),
-                }
-                logger.debug(
-                    f"Resolved '{name}' -> Slack user {result['slack_id']} "
-                    f"(score: {result['match_score']:.2f})"
-                )
-
-            # Cache the result (even if empty to avoid repeated lookups)
-            # Enforce cache size limit
-            if len(self._slack_cache) >= self._max_slack_cache_size:
-                # Remove oldest entry
-                oldest_key = next(iter(self._slack_cache))
-                del self._slack_cache[oldest_key]
-            self._slack_cache[name] = result
-
-        except Exception as e:
-            logger.debug(f"Slack lookup failed for '{name}': {e}")
-
-        return result
-
-    async def _enrich_attendees_with_slack(self, attendees: list[dict]) -> list[dict]:
-        """
-        Enrich attendees with Slack data (photo paths).
-
-        Args:
-            attendees: List of attendee dicts with 'name' key
-
-        Returns:
-            Enriched attendees with 'slack_id' and 'photo_path' added
-        """
-        enriched = []
-        for attendee in attendees:
-            name = attendee.get("name", "")
-            if not name:
-                enriched.append(attendee)
-                continue
-
-            # Get Slack data
-            slack_data = await self._resolve_attendee_slack_id(name)
-
-            # Merge with attendee data
-            enriched_attendee = {**attendee}
-            if slack_data.get("slack_id"):
-                enriched_attendee["slack_id"] = slack_data["slack_id"]
-            if slack_data.get("photo_path"):
-                enriched_attendee["photo_path"] = slack_data["photo_path"]
-            if slack_data.get("display_name"):
-                enriched_attendee["slack_display_name"] = slack_data["display_name"]
-
-            enriched.append(enriched_attendee)
-
-        return enriched
 
     # =========================================================================
     # Rendering
@@ -870,68 +704,64 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         - Checks _video_mode to render black or full content
         - Mode can be changed at runtime without restarting
         """
+        state = self._state
         try:
-            from tool_modules.aa_meet_bot.src.video_generator import (
-                Attendee,
-                RealtimeVideoRenderer,
-                VideoConfig,
-            )
-
             # Create config
-            if self._width == 1280 and self._height == 720:
+            if state.format.width == 1280 and state.format.height == 720:
                 config = VideoConfig.hd_720p()
             else:
                 config = VideoConfig()  # Default 1080p
 
             # Create renderer with audio source for waveform
-            sink_input_idx = getattr(self, "_sink_input_index", None)
-            self._renderer = RealtimeVideoRenderer(
+            renderer = DaemonRenderer(
                 config=config,
-                audio_source=self._audio_input,
-                sink_input_index=sink_input_idx,
+                audio_source=state.audio.input,
+                sink_input_index=state.audio.sink_input_index,
             )
+            state.job.renderer = renderer
 
             # Set initial video mode
-            self._renderer.set_video_mode(self._video_mode)
+            if state.job.video_mode:
+                renderer.set_video_mode(state.job.video_mode)
 
             logger.info(
-                f"Starting render loop to {self._current_device} "
-                f"(mode={self._video_mode}, audio_input={self._audio_input}, "
-                f"sink_input_index={sink_input_idx})"
+                "Starting render loop to %s (mode=%s, audio_input=%s, sink_input_index=%s)",
+                state.job.device,
+                state.job.video_mode,
+                state.audio.input,
+                state.audio.sink_input_index,
             )
 
             # Get initial attendees
-            attendee_objs = [
-                Attendee(name=a.get("name", "Unknown")) for a in self._attendees
-            ]
+            attendee_objs = [Attendee(name=a.get("name", "Unknown")) for a in state.attendees]
             if not attendee_objs:
                 attendee_objs = [Attendee(name="Waiting for participants...")]
 
             # Signal that video is ready
-            self.emit_event("VideoReady", self._current_device)
-            logger.info(f"Video ready on {self._current_device}")
+            self.emit_event("VideoReady", state.job.device)
+            logger.info("Video ready on %s", state.job.device)
 
             # Run the renderer's main loop - it handles v4l2, mode switching, everything
-            await self._renderer.stream_realtime(
+            await renderer.stream_realtime(
                 attendees=attendee_objs,
-                video_device=self._current_device,
+                video_device=state.job.device,
                 loop=True,
             )
 
         except asyncio.CancelledError:
             logger.info("Render loop cancelled")
             raise
-        except Exception as e:
-            logger.error(f"Render loop error: {e}")
-            self._status = "error"
+        except VIDEO_ERRORS as e:
+            logger.error("Render loop error: %s", e)
+            state.job.status = "error"
             self.emit_event("Error", str(e))
         finally:
-            if self._renderer:
+            if state.job.renderer:
                 try:
-                    await self._renderer.stop_async()
-                except Exception as exc:
+                    await state.job.renderer.stop_async()
+                except VIDEO_ERRORS as exc:
                     logger.debug("Suppressed error: %s", exc)
-                self._renderer = None
+                state.job.renderer = None
 
     # =========================================================================
     # DaemonDBusBase Implementation
@@ -939,16 +769,17 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
     async def get_service_stats(self) -> dict:
         """Return service-specific statistics."""
+        state = self._state
         return {
-            "status": self._status,
-            "device": self._current_device,
-            "audio_input": self._audio_input,
-            "audio_output": self._audio_output,
-            "flip": self._flip,
-            "frame_rate": self._frame_rate,
-            "frames_rendered": self._frames_rendered,
-            "attendees_count": len(self._attendees),
-            "streaming_mode": self._streaming_mode,
+            "status": state.job.status,
+            "device": state.job.device,
+            "audio_input": state.audio.input,
+            "audio_output": state.audio.output,
+            "flip": state.format.flip,
+            "frame_rate": state.stats.frame_rate,
+            "frames_rendered": state.stats.frames_rendered,
+            "attendees_count": len(state.attendees),
+            "streaming_mode": self._stream.mode,
             "test_mode": self.test_mode,
         }
 
@@ -958,23 +789,22 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 
     async def health_check(self) -> dict:
         """Perform health check."""
+        state = self._state
         checks = {
             "running": self.is_running,
             "dbus_connected": self._bus is not None,
         }
 
-        if self._status == "rendering":
+        if state.job.status == "rendering":
             checks["rendering"] = True
-            checks["device_exists"] = (
-                self._current_device and Path(self._current_device).exists()
-            )
+            checks["device_exists"] = bool(state.job.device and Path(state.job.device).exists())
 
         healthy = checks.get("running", False) and checks.get("dbus_connected", False)
 
         return {
             "healthy": healthy,
             "checks": checks,
-            "message": f"Video daemon {self._status}",
+            "message": f"Video daemon {state.job.status}",
             "timestamp": time.time(),
         }
 
@@ -987,7 +817,7 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         """
         logger.info("System wake detected")
         # If we were rendering, the device may be stale - stop and let caller restart
-        if self._status == "rendering":
+        if self._state.job.status == "rendering":
             logger.warning("Was rendering before sleep - stopping render")
             await self._handle_stop_video()
 
@@ -1000,39 +830,33 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         await super().startup()
 
         # Start D-Bus if enabled
-        if self.enable_dbus:
-            if not await self.start_dbus():
-                logger.error("Failed to start D-Bus, continuing without it")
+        if self.enable_dbus and not await self.start_dbus():
+            logger.error("Failed to start D-Bus, continuing without it")
 
         # If --create-device was specified, create the device now
         if self.create_device:
             try:
-                device_path = setup_v4l2_device(self._width, self._height)
-                self._current_device = device_path
-                logger.info(f"Created video device: {device_path}")
-            except Exception as e:
-                logger.error(f"Failed to create video device: {e}")
+                device_path = setup_v4l2_device(self._state.format.width, self._state.format.height)
+                self._state.job.device = device_path
+                logger.info("Created video device: %s", device_path)
+            except VIDEO_ERRORS as e:
+                logger.error("Failed to create video device: %s", e)
 
         self.is_running = True
-        logger.info(
-            f"Video daemon ready (flip={self._flip}, create_device={self.create_device})"
-        )
+        logger.info("Video daemon ready (flip=%s, create_device=%s)", self._state.format.flip, self.create_device)
         logger.info("Waiting for D-Bus commands...")
 
     async def run_daemon(self):
         """Main daemon loop - wait for shutdown."""
-        try:
-            while not self._shutdown_requested:
-                await asyncio.sleep(1.0)
+        state = self._state
+        while not self._shutdown_requested:
+            await asyncio.sleep(1.0)
 
-                # Update frame rate if rendering
-                if self._status == "rendering" and self._render_start_time:
-                    elapsed = time.time() - self._render_start_time
-                    if elapsed > 0:
-                        self._frame_rate = self._frames_rendered / elapsed
-
-        except asyncio.CancelledError:
-            logger.info("Daemon cancelled")
+            # Update frame rate if rendering
+            if state.job.status == "rendering" and state.stats.start_time:
+                elapsed = time.time() - state.stats.start_time
+                if elapsed > 0:
+                    state.stats.frame_rate = state.stats.frames_rendered / elapsed
 
     async def shutdown(self):
         """Clean up daemon resources."""
@@ -1058,67 +882,40 @@ class VideoDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
 # =============================================================================
 
 
-async def check_status():
-    """Check if daemon is running and get status."""
+async def _call_daemon(action: Callable[..., Awaitable]) -> bool:
+    """Run an action against the running daemon over D-Bus and print its JSON result."""
     client = get_client("video")
     try:
         if await client.connect():
-            status = await client.get_status()
+            result = await action(client)
             await client.disconnect()
-            print(json.dumps(status, indent=2))
+            print(json.dumps(result, indent=2))
             return True
-    except Exception as e:
+    except VIDEO_ERRORS as e:
         print(f"Error: {e}")
     print("Video daemon is not running")
     return False
+
+
+async def check_status():
+    """Check if daemon is running and get status."""
+    return await _call_daemon(lambda client: client.get_status())
 
 
 async def stop_daemon():
     """Stop the running daemon."""
-    client = get_client("video")
-    try:
-        if await client.connect():
-            result = await client.shutdown()
-            await client.disconnect()
-            print(json.dumps(result, indent=2))
-            return True
-    except Exception as e:
-        print(f"Error: {e}")
-    print("Video daemon is not running")
-    return False
+    return await _call_daemon(lambda client: client.shutdown())
 
 
 async def start_video_cli(device: str, audio_input: str, audio_output: str, flip: bool):
     """Start video rendering via D-Bus."""
-    client = get_client("video")
-    try:
-        if await client.connect():
-            result = await client.call_method(
-                "start_video",
-                [device, audio_input or "", audio_output or "", 1920, 1080, flip],
-            )
-            await client.disconnect()
-            print(json.dumps(result, indent=2))
-            return True
-    except Exception as e:
-        print(f"Error: {e}")
-    print("Video daemon is not running")
-    return False
+    args = [device, audio_input or "", audio_output or "", 1920, 1080, flip]
+    return await _call_daemon(lambda client: client.call_method("start_video", args))
 
 
 async def stop_video_cli():
     """Stop video rendering via D-Bus."""
-    client = get_client("video")
-    try:
-        if await client.connect():
-            result = await client.call_method("stop_video", [])
-            await client.disconnect()
-            print(json.dumps(result, indent=2))
-            return True
-    except Exception as e:
-        print(f"Error: {e}")
-    print("Video daemon is not running")
-    return False
+    return await _call_daemon(lambda client: client.call_method("stop_video", []))
 
 
 if __name__ == "__main__":
