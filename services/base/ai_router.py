@@ -31,37 +31,57 @@ import json
 import logging
 import os
 import shutil
+import time
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Any, ClassVar
 
 logger = logging.getLogger(__name__)
+
+
+# Failures a backend call or its response can raise. They are turned into a failed LLMResponse so one bad
+# backend doesn't stop the caller; programming errors outside this set are not swallowed.
+ANALYSIS_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    LookupError,
+    TypeError,
+    AttributeError,
+)
+
+
+def _utcnow() -> datetime:
+    """Return the current time as a timezone-aware UTC datetime."""
+    return datetime.now(tz=timezone.utc)
 
 
 class LLMUnavailableError(Exception):
     """Raised when no LLM backend is available."""
 
-    pass
-
 
 class LLMAnalysisError(Exception):
     """Raised when LLM analysis fails."""
 
-    pass
-
 
 @dataclass
-class LLMResponse:
-    """Response from an LLM analysis."""
+class _LLMResponseCore:
+    """The text, findings and origin of an LLM response (first fields of LLMResponse)."""
 
     text: str
     findings: list = field(default_factory=list)
     done: bool = False
     backend: str = ""
+
+
+@dataclass
+class LLMResponse(_LLMResponseCore):
+    """Response from an LLM analysis."""
+
     latency_ms: int = 0
     success: bool = True
-    error: Optional[str] = None
-    timestamp: datetime = field(default_factory=datetime.now)
+    error: str | None = None
+    timestamp: datetime = field(default_factory=_utcnow)
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -77,6 +97,37 @@ class LLMResponse:
         }
 
 
+PROMPT_SUFFIX = """
+
+IMPORTANT: Return your response as valid JSON with this structure:
+{
+    "findings": [
+        {
+            "file": "path/to/file.py",
+            "line": 123,
+            "category": "unused_imports|dead_code|bare_except|security|...",
+            "description": "Description of the issue",
+            "severity": "critical|high|medium|low",
+            "suggestion": "Actionable fix (e.g., 'Remove import on line 42')"
+        }
+    ],
+    "done": true  // Set to true when you've found all issues or confirmed none exist
+}
+
+Category guidelines:
+- unused_imports: Import statements that are never used
+- unused_variables: Variables assigned but never read
+- dead_code: Functions/classes never called, unreachable code
+- bare_except: Using 'except:' without specifying exception type
+- empty_except: Exception handlers that do nothing (pass)
+- security: Hardcoded secrets, injection vulnerabilities
+- race_conditions: Concurrent access without synchronization
+- memory_leaks: Unbounded caches, unclosed resources
+
+If no issues found, return: {"findings": [], "done": true}
+"""
+
+
 class AIModelRouter:
     """
     Route AI requests to LLM backends.
@@ -86,7 +137,7 @@ class AIModelRouter:
     """
 
     # Backend configurations - CLI commands and arguments
-    BACKENDS = {
+    BACKENDS: ClassVar[dict[str, dict[str, Any]]] = {
         "claude": {
             "cmd": ["claude", "--print", "--dangerously-skip-permissions"],
             "check_cmd": ["claude", "--version"],
@@ -114,9 +165,9 @@ class AIModelRouter:
     }
 
     # Priority order for backend selection
-    PRIORITY = ["claude", "gemini", "codex", "opencode"]
+    PRIORITY: ClassVar[list[str]] = ["claude", "gemini", "codex", "opencode"]
 
-    def __init__(self, preferred_backend: Optional[str] = None):
+    def __init__(self, preferred_backend: str | None = None):
         """
         Initialize the AI router.
 
@@ -125,8 +176,39 @@ class AIModelRouter:
         """
         self.preferred_backend = preferred_backend
         self._availability_cache: dict[str, bool] = {}
-        self._cache_time: Optional[datetime] = None
+        self._cache_time: datetime | None = None
         self._cache_ttl_seconds = 300  # 5 minutes
+
+    async def _check_backend(self, name: str) -> tuple[str, bool]:
+        """Check whether one backend's CLI exists and answers its version check."""
+        check_cmd = self.BACKENDS[name]["check_cmd"]
+
+        # First check if command exists
+        if not shutil.which(check_cmd[0]):
+            logger.debug("%s: command not found", name)
+            return name, False
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *check_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=10)
+
+            available = proc.returncode == 0
+            if available:
+                logger.debug("%s: available", name)
+            else:
+                logger.debug("%s: check failed (exit code %s)", name, proc.returncode)
+            return name, available
+
+        except asyncio.TimeoutError:
+            logger.debug("%s: check timed out", name)
+            return name, False
+        except ANALYSIS_ERRORS as e:
+            logger.debug("%s: check error - %s", name, e)
+            return name, False
 
     async def check_availability(self, force_refresh: bool = False) -> dict[str, bool]:
         """
@@ -140,54 +222,17 @@ class AIModelRouter:
         """
         # Check cache
         if not force_refresh and self._cache_time:
-            age = (datetime.now() - self._cache_time).total_seconds()
+            age = (_utcnow() - self._cache_time).total_seconds()
             if age < self._cache_ttl_seconds:
                 return self._availability_cache.copy()
 
-        results = {}
-
-        # Check each backend in parallel
-        async def check_backend(name: str) -> tuple[str, bool]:
-            config = self.BACKENDS[name]
-            check_cmd = config["check_cmd"]
-
-            # First check if command exists
-            if not shutil.which(check_cmd[0]):
-                logger.debug(f"{name}: command not found")
-                return name, False
-
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *check_cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                _, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
-
-                available = proc.returncode == 0
-                if available:
-                    logger.debug(f"{name}: available")
-                else:
-                    logger.debug(f"{name}: check failed (exit code {proc.returncode})")
-                return name, available
-
-            except asyncio.TimeoutError:
-                logger.debug(f"{name}: check timed out")
-                return name, False
-            except Exception as e:
-                logger.debug(f"{name}: check error - {e}")
-                return name, False
-
-        # Run checks in parallel
-        tasks = [check_backend(name) for name in self.BACKENDS]
-        check_results = await asyncio.gather(*tasks)
-
-        for name, available in check_results:
-            results[name] = available
+        # Run the checks in parallel
+        check_results = await asyncio.gather(*(self._check_backend(name) for name in self.BACKENDS))
+        results = dict(check_results)
 
         # Update cache
         self._availability_cache = results
-        self._cache_time = datetime.now()
+        self._cache_time = _utcnow()
 
         return results
 
@@ -213,16 +258,14 @@ class AIModelRouter:
                 return name
 
         # No backend available
-        raise LLMUnavailableError(
-            "No LLM backend available. Install one of: claude, gemini, codex, opencode"
-        )
+        raise LLMUnavailableError("No LLM backend available. Install one of: claude, gemini, codex, opencode")
 
     async def analyze(
         self,
         prompt: str,
         task: str = "analysis",
-        backend: Optional[str] = None,
-        timeout: Optional[int] = None,
+        backend: str | None = None,
+        timeout: int | None = None,
     ) -> LLMResponse:
         """
         Analyze using an LLM backend.
@@ -244,147 +287,100 @@ class AIModelRouter:
         if backend:
             availability = await self.check_availability()
             if not availability.get(backend):
-                raise LLMUnavailableError(
-                    f"Requested backend '{backend}' is not available"
-                )
+                raise LLMUnavailableError(f"Requested backend '{backend}' is not available")
             selected_backend = backend
         else:
             selected_backend = await self.get_best_backend()
 
         config = self.BACKENDS[selected_backend]
-        cmd = config["cmd"]
         cmd_timeout = timeout or config["timeout"]
 
-        logger.info(f"Running {task} analysis with {selected_backend}")
-        start_time = datetime.now()
+        logger.info("Running %s analysis with %s", task, selected_backend)
+        start_time = time.monotonic()
 
         try:
-            # Build the full prompt with JSON output instruction
-            full_prompt = f"""{prompt}
-
-IMPORTANT: Return your response as valid JSON with this structure:
-{{
-    "findings": [
-        {{
-            "file": "path/to/file.py",
-            "line": 123,
-            "category": "unused_imports|dead_code|bare_except|security|...",
-            "description": "Description of the issue",
-            "severity": "critical|high|medium|low",
-            "suggestion": "Actionable fix (e.g., 'Remove import on line 42')"
-        }}
-    ],
-    "done": true  // Set to true when you've found all issues or confirmed none exist
-}}
-
-Category guidelines:
-- unused_imports: Import statements that are never used
-- unused_variables: Variables assigned but never read
-- dead_code: Functions/classes never called, unreachable code
-- bare_except: Using 'except:' without specifying exception type
-- empty_except: Exception handlers that do nothing (pass)
-- security: Hardcoded secrets, injection vulnerabilities
-- race_conditions: Concurrent access without synchronization
-- memory_leaks: Unbounded caches, unclosed resources
-
-If no issues found, return: {{"findings": [], "done": true}}
-"""
-
-            # Run the LLM command
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env={**os.environ},
+            return await self._run_backend(
+                selected_backend, config["cmd"], prompt + PROMPT_SUFFIX, cmd_timeout, start_time
             )
+        except ANALYSIS_ERRORS as e:
+            logger.exception("%s analysis error", selected_backend)
+            return self._failure(selected_backend, start_time, str(e))
 
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(full_prompt.encode()),
-                    timeout=cmd_timeout,
-                )
-            except asyncio.TimeoutError:
-                # Kill the subprocess on timeout to prevent zombie processes
-                proc.kill()
-                await proc.wait()
-                latency_ms = int((datetime.now() - start_time).total_seconds() * 1000)
-                logger.error(
-                    f"{selected_backend} analysis timed out after {cmd_timeout}s"
-                )
-                return LLMResponse(
-                    text="",
-                    backend=selected_backend,
-                    latency_ms=latency_ms,
-                    success=False,
-                    error=f"Timeout after {cmd_timeout}s",
-                )
+    @staticmethod
+    def _failure(backend: str, start_time: float, error: str) -> LLMResponse:
+        """Build a failed response carrying the time elapsed since ``start_time``."""
+        latency_ms = int((time.monotonic() - start_time) * 1000)
+        return LLMResponse(text="", backend=backend, latency_ms=latency_ms, success=False, error=error)
 
-            latency_ms = int((datetime.now() - start_time).total_seconds() * 1000)
+    async def _run_backend(
+        self, backend: str, cmd: list[str], full_prompt: str, cmd_timeout: float, start_time: float
+    ) -> LLMResponse:
+        """Run the backend CLI with the prompt on stdin and turn its output into a response."""
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={**os.environ},
+        )
 
-            if proc.returncode != 0:
-                error_msg = stderr.decode().strip() if stderr else "Unknown error"
-                logger.error(f"{selected_backend} analysis failed: {error_msg}")
-                return LLMResponse(
-                    text="",
-                    backend=selected_backend,
-                    latency_ms=latency_ms,
-                    success=False,
-                    error=error_msg,
-                )
-
-            # Parse response
-            response_text = stdout.decode().strip()
-            logger.debug(
-                f"{selected_backend} response ({latency_ms}ms): {response_text[:200]}..."
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(full_prompt.encode()),
+                timeout=cmd_timeout,
             )
+        except asyncio.TimeoutError:
+            # Kill the subprocess on timeout to prevent zombie processes
+            proc.kill()
+            await proc.wait()
+            logger.error("%s analysis timed out after %ss", backend, cmd_timeout)
+            return self._failure(backend, start_time, f"Timeout after {cmd_timeout}s")
 
-            # Try to parse as JSON
-            findings = []
-            done = False
+        latency_ms = int((time.monotonic() - start_time) * 1000)
 
-            try:
-                # Find JSON in response (may be wrapped in markdown code blocks)
-                json_text = response_text
-                if "```json" in json_text:
-                    json_text = json_text.split("```json")[1].split("```")[0]
-                elif "```" in json_text:
-                    json_text = json_text.split("```")[1].split("```")[0]
+        if proc.returncode != 0:
+            error_msg = stderr.decode().strip() if stderr else "Unknown error"
+            logger.error("%s analysis failed: %s", backend, error_msg)
+            return self._failure(backend, start_time, error_msg)
 
-                data = json.loads(json_text.strip())
-                findings = data.get("findings", [])
-                done = data.get("done", False)
+        # Parse response
+        response_text = stdout.decode().strip()
+        logger.debug("%s response (%sms): %s...", backend, latency_ms, response_text[:200])
 
-            except json.JSONDecodeError:
-                # Response wasn't JSON, treat as raw text
-                logger.warning(f"Could not parse JSON from {selected_backend} response")
+        findings, done = self._parse_findings(backend, response_text)
+        return LLMResponse(
+            text=response_text,
+            findings=findings,
+            done=done,
+            backend=backend,
+            latency_ms=latency_ms,
+            success=True,
+        )
 
-            return LLMResponse(
-                text=response_text,
-                findings=findings,
-                done=done,
-                backend=selected_backend,
-                latency_ms=latency_ms,
-                success=True,
-            )
+    @staticmethod
+    def _parse_findings(backend: str, response_text: str) -> tuple[list, bool]:
+        """Extract ``findings`` and ``done`` from a JSON reply (possibly inside a markdown code block)."""
+        try:
+            json_text = response_text
+            if "```json" in json_text:
+                json_text = json_text.split("```json")[1].split("```")[0]
+            elif "```" in json_text:
+                json_text = json_text.split("```")[1].split("```")[0]
 
-        except Exception as e:
-            latency_ms = int((datetime.now() - start_time).total_seconds() * 1000)
-            logger.exception(f"{selected_backend} analysis error: {e}")
-            return LLMResponse(
-                text="",
-                backend=selected_backend,
-                latency_ms=latency_ms,
-                success=False,
-                error=str(e),
-            )
+            data = json.loads(json_text.strip())
+            return data.get("findings", []), data.get("done", False)
+
+        except json.JSONDecodeError:
+            # Response wasn't JSON, treat as raw text
+            logger.warning("Could not parse JSON from %s response", backend)
+            return [], False
 
     async def analyze_with_retry(
         self,
         prompt: str,
         task: str = "analysis",
         max_retries: int = 2,
-        timeout: Optional[int] = None,
+        timeout: int | None = None,
     ) -> LLMResponse:
         """
         Analyze with automatic retry on different backends.
@@ -412,9 +408,7 @@ If no issues found, return: {{"findings": [], "done": true}}
 
         errors = []
         for backend in available_backends[:max_retries]:
-            response = await self.analyze(
-                prompt, task, backend=backend, timeout=timeout
-            )
+            response = await self.analyze(prompt, task, backend=backend, timeout=timeout)
             if response.success:
                 return response
             errors.append(f"{backend}: {response.error}")
@@ -422,11 +416,11 @@ If no issues found, return: {{"findings": [], "done": true}}
         raise LLMAnalysisError(f"All backends failed: {'; '.join(errors)}")
 
 
-# Global router instance
-_router: Optional[AIModelRouter] = None
+# Global router instance, created on first use
+_ROUTERS: dict[str, AIModelRouter] = {}
 
 
-def get_ai_router(preferred_backend: Optional[str] = None) -> AIModelRouter:
+def get_ai_router(preferred_backend: str | None = None) -> AIModelRouter:
     """
     Get or create the global AI router instance.
 
@@ -436,7 +430,6 @@ def get_ai_router(preferred_backend: Optional[str] = None) -> AIModelRouter:
     Returns:
         AIModelRouter instance
     """
-    global _router
-    if _router is None:
-        _router = AIModelRouter(preferred_backend=preferred_backend)
-    return _router
+    if "global" not in _ROUTERS:
+        _ROUTERS["global"] = AIModelRouter(preferred_backend=preferred_backend)
+    return _ROUTERS["global"]
