@@ -266,21 +266,21 @@ class StyleAnalyzer:
         "wait",
     ]
 
-    # Emoji regex
+    # Disjoint emoji, dingbat, and symbol ranges. The overlapping dingbat
+    # spans U+2702–U+27B0 and U+2700–U+27BF are one range. Supplementary blocks
+    # are separate classes so they are not read as overlapping U+FFFD spans.
+    # The legacy U+24C2–U+1F251 span is omitted: it also matched U+FFFD and
+    # non-emoji text.
     EMOJI_PATTERN = re.compile(
         "["
-        "\U0001f600-\U0001f64f"  # emoticons
-        "\U0001f300-\U0001f5ff"  # symbols & pictographs
-        "\U0001f680-\U0001f6ff"  # transport & map
-        "\U0001f1e0-\U0001f1ff"  # flags
-        "\U00002702-\U000027b0"
-        "\U000024c2-\U0001f251"
-        "\U0001f900-\U0001f9ff"  # supplemental symbols
-        "\U0001fa00-\U0001fa6f"  # chess symbols
-        "\U0001fa70-\U0001faff"  # symbols extended-A
-        "\U00002600-\U000026ff"  # misc symbols
-        "\U00002700-\U000027bf"  # dingbats
+        "\u2600-\u26ff"  # misc symbols
+        "\u2700-\u27bf"  # dingbats
         "]"
+        "|[\U0001f1e0-\U0001f1ff]"  # flags
+        "|[\U0001f300-\U0001f5ff]"  # symbols & pictographs
+        "|[\U0001f600-\U0001f64f]"  # emoticons
+        "|[\U0001f680-\U0001f6ff]"  # transport & map
+        "|[\U0001f900-\U0001faff]"  # supplemental symbols, chess, extended-A
     )
 
     def __init__(self):
