@@ -69,6 +69,26 @@ ALLOWED_ORDER_COLUMNS = frozenset(
     }
 )
 
+# Exact-match filters get_findings accepts, and the optional-filter query built from them. Every filter is
+# a "(? = 0 OR column = ?)" test bound to parameters, so the SQL never contains a caller-supplied value.
+_EXACT_FILTERS = ("loop", "file", "category", "severity", "status")
+_FINDINGS_QUERY = (
+    "SELECT * FROM findings WHERE "
+    + " AND ".join(f"(? = 0 OR {column} = ?)" for column in _EXACT_FILTERS)
+    + " AND (? = 0 OR file LIKE ?) AND (? = 0 OR description LIKE ?)"
+    + " ORDER BY {order} LIMIT ? OFFSET ?"
+)
+# One complete, constant statement per whitelisted ordering
+_FINDINGS_QUERIES = {order: _FINDINGS_QUERY.format(order=order) for order in ALLOWED_ORDER_COLUMNS}
+_DEFAULT_ORDER = "detected_at DESC"
+
+# Statements update_status runs, by the status being set
+_UPDATE_STATUS_SQL = {
+    "acknowledged": "UPDATE findings SET status = ?, acknowledged_at = ? WHERE id = ?",
+    "fixed": "UPDATE findings SET status = ?, fixed_at = ? WHERE id = ?",
+}
+_UPDATE_STATUS_ONLY_SQL = "UPDATE findings SET status = ? WHERE id = ?"
+
 
 def _now_iso() -> str:
     """Return the current local time as a timezone-aware ISO string (same text as before, plus the UTC offset)."""
@@ -302,28 +322,14 @@ class SlopDatabase:
         """
         db = await self._connection()
 
-        query = "SELECT * FROM findings"
+        filters = filters or {}
         params: list[Any] = []
+        for column in _EXACT_FILTERS:
+            params.extend([int(column in filters), filters.get(column)])
+        for field in ("file_like", "description_like"):
+            params.extend([int(field in filters), f"%{filters.get(field)}%"])
 
-        if filters:
-            conditions = []
-            for field, value in filters.items():
-                if field in ("loop", "file", "category", "severity", "status"):
-                    conditions.append(f"{field} = ?")
-                    params.append(value)
-                elif field == "file_like":
-                    conditions.append("file LIKE ?")
-                    params.append(f"%{value}%")
-                elif field == "description_like":
-                    conditions.append("description LIKE ?")
-                    params.append(f"%{value}%")
-
-            if conditions:
-                query += " WHERE " + " AND ".join(conditions)
-
-        if order_by not in ALLOWED_ORDER_COLUMNS:
-            order_by = "detected_at DESC"
-        query += f" ORDER BY {order_by} LIMIT ? OFFSET ?"
+        query = _FINDINGS_QUERIES.get(order_by) or _FINDINGS_QUERIES[_DEFAULT_ORDER]
         params.extend([limit, offset])
 
         async with db.execute(query, params) as cursor:
@@ -366,22 +372,11 @@ class SlopDatabase:
         """
         db = await self._connection()
 
-        timestamp_field = None
-        if status == "acknowledged":
-            timestamp_field = "acknowledged_at"
-        elif status == "fixed":
-            timestamp_field = "fixed_at"
-
-        if timestamp_field:
-            await db.execute(
-                f"UPDATE findings SET status = ?, {timestamp_field} = ? WHERE id = ?",
-                (status, _now_iso(), finding_id),
-            )
+        statement = _UPDATE_STATUS_SQL.get(status)
+        if statement:
+            await db.execute(statement, (status, _now_iso(), finding_id))
         else:
-            await db.execute(
-                "UPDATE findings SET status = ? WHERE id = ?",
-                (status, finding_id),
-            )
+            await db.execute(_UPDATE_STATUS_ONLY_SQL, (status, finding_id))
 
         await db.commit()
         return db.total_changes > 0
