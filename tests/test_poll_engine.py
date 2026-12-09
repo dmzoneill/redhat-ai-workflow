@@ -1,5 +1,6 @@
 """Tests for tool_modules/aa_workflow/src/poll_engine.py - Event-based polling triggers."""
 
+import asyncio
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -20,6 +21,11 @@ from tool_modules.aa_workflow.src.poll_engine import (
 def _private(obj, name):
     """Read a private attribute by name (tests only)."""
     return getattr(obj, name)
+
+
+def _set_private(obj, name, value):
+    """Set an attribute by name (tests only)."""
+    setattr(obj, name, value)
 
 
 def _dedup(engine):
@@ -780,6 +786,34 @@ class TestPollEngine:
         await engine.start()  # Should not create another task
         assert _private(engine, "_task") is task1
         await engine.stop()
+
+    @pytest.mark.asyncio
+    async def test_stop_cancels_the_poll_task_and_waits_for_it(self):
+        """Stop cancels the running poll task and returns once it has finished."""
+        engine = PollEngine()
+        engine.configure(poll_sources={}, poll_jobs=[])
+        await engine.start()
+        task = _private(engine, "_task")
+        await engine.stop()
+        assert task.done()
+        assert task.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_stop_survives_a_poll_task_that_fails_while_being_cancelled(self):
+        """A poll task that raises while it is cancelled does not break stop."""
+
+        async def failing_poll():
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                raise RuntimeError("poll broke") from None
+
+        engine = PollEngine()
+        task = asyncio.create_task(failing_poll())
+        _set_private(engine, "_task", task)
+        await asyncio.sleep(0)
+        await engine.stop()
+        assert isinstance(task.exception(), RuntimeError)
 
 
 # ==================== Global functions ====================

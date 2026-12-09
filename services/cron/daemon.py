@@ -517,8 +517,6 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             try:
                 await self._write_state()
                 await asyncio.sleep(30)
-            except asyncio.CancelledError:
-                break
             except CRON_ERRORS as e:
                 logger.error("State writer error: %s", e)
                 await asyncio.sleep(30)
@@ -561,10 +559,7 @@ class CronDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
         # Stop state writer task
         if self._state_writer_task:
             self._state_writer_task.cancel()
-            try:
-                await self._state_writer_task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(self._state_writer_task, return_exceptions=True)
 
         # Stop sleep monitor
         try:

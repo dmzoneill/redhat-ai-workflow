@@ -333,6 +333,45 @@ async def test_state_writer_loop_writes_until_shutdown(env, monkeypatch):
     assert len(writes) == 3
 
 
+async def test_state_writer_loop_lets_cancellation_through(env):
+    """A cancelled writer ends as a cancelled task instead of returning normally."""
+
+    async def cancelled_write():
+        raise asyncio.CancelledError
+
+    _set_private(env.daemon, "_write_state", cancelled_write)
+    with pytest.raises(asyncio.CancelledError):
+        await _private(env.daemon, "_state_writer_loop")()
+
+
+async def test_shutdown_survives_a_writer_that_fails_while_being_cancelled(env, monkeypatch):
+    """Shutdown cancels the writer, ignores how it ends and still stops the rest."""
+    stopped = []
+
+    async def stop_scheduler():
+        stopped.append("scheduler")
+
+    async def noop():
+        return None
+
+    async def failing_writer():
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            raise RuntimeError("writer broke") from None
+
+    monkeypatch.setattr(cron, "stop_scheduler", stop_scheduler)
+    _set_private(env.daemon, "stop_sleep_monitor", noop)
+    _set_private(env.daemon, "stop_dbus", noop)
+    env.daemon.is_running = True
+    writer = asyncio.create_task(failing_writer())
+    _set_private(env.daemon, "_state_writer_task", writer)
+    await asyncio.sleep(0)
+    await env.daemon.shutdown()
+    assert stopped == ["scheduler"]
+    assert isinstance(writer.exception(), RuntimeError)
+
+
 async def test_wake_handler_reports_jobs_and_survives_errors(env, capsys):
     """Waking prints the active jobs; an error is reported rather than raised."""
     await env.daemon.on_system_wake()

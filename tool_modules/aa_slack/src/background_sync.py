@@ -297,10 +297,7 @@ class BackgroundSync:
         except asyncio.TimeoutError:
             logger.warning("Background sync didn't stop gracefully, cancelling")
             self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(self._task, return_exceptions=True)
 
         self._task = None
         logger.info("Background sync stopped")
