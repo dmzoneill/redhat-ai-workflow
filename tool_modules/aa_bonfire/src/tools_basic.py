@@ -161,7 +161,8 @@ async def _check_aa_image_exists(template_ref: str, image_base: str) -> str | No
     repository = "aap-aa-tenant/aap-aa-main/automation-analytics-backend-main"
     image_ref = f"docker://quay.io/redhat-user-workloads/{repository}:{template_ref}"
 
-    logger.info("Checking if image exists: %s", image_ref)
+    # The image reference includes the commit id. Log the check, not the reference.
+    logger.info("Checking whether the Konflux image exists in Quay")
 
     check_success, check_output = await run_cmd(
         ["skopeo", "inspect", "--raw", image_ref],
@@ -194,7 +195,7 @@ The image for commit `{template_ref[:12]}...` does not exist in redhat-user-work
     return None
 
 
-async def _bonfire_deploy_aa_impl(
+async def bonfire_deploy_aa_impl(
     namespace: str,
     template_ref: str,
     image_tag: str,
@@ -227,10 +228,8 @@ async def _bonfire_deploy_aa_impl(
 
     args = aa_deploy_args(app_cfg, namespace, timeout, (template_ref, digest))
 
-    # Log the full command for debugging
     cmd_preview = f"KUBECONFIG={get_ephemeral_kubeconfig()} bonfire {' '.join(args)}"
-    # Log only the bonfire arguments; the kubeconfig path stays out of logs.
-    logger.info("Deploying AA: bonfire %s", " ".join(args))
+    logger.info("Deploying AA namespace=%s", namespace)
 
     success, output = await run_bonfire(args, timeout=timeout + 120)
 
@@ -527,7 +526,7 @@ def register_tools(server: "FastMCP") -> int:
         Returns:
             Deployment status.
         """
-        return await _bonfire_deploy_aa_impl(namespace, template_ref, image_tag, billing, timeout)
+        return await bonfire_deploy_aa_impl(namespace, template_ref, image_tag, billing, timeout)
 
     @auto_heal_ephemeral()
     @registry.tool()
