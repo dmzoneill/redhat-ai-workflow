@@ -1,4 +1,3 @@
-# pylint: disable=duplicate-code,cyclic-import
 """Scheduler job execution engine.
 
 JobRunner is the single implementation of cron job execution. CronScheduler
@@ -16,9 +15,10 @@ import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 import yaml
+from fastmcp.exceptions import FastMCPError
 
 from tool_modules.aa_workflow.src.notification_emitter import (
     notify_cron_job_completed,
@@ -28,6 +28,8 @@ from tool_modules.aa_workflow.src.notification_emitter import (
 from tool_modules.common import PROJECT_ROOT
 
 from .scheduler_config import SKILLS_DIR, RetryConfig, expand_vpn_script
+from .scheduler_failures import classify_failure
+from .skill_engine import SkillExecutor
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -37,9 +39,42 @@ if TYPE_CHECKING:
 try:
     from scripts.common.config_loader import load_config as _load_paths_config
 except ImportError:  # optional path config; VPN uses the default script
-    _load_paths_config = None  # type: ignore[assignment]
+
+    def _load_paths_config() -> dict[str, Any]:
+        """Return an empty config when the optional path config loader is not available."""
+        return {}
+
 
 logger = logging.getLogger(__name__)
+
+# Failures a skill run can raise. They are recorded as a failed attempt (and may be retried) instead of stopping
+# the scheduler; programming errors outside this set are not swallowed.
+SKILL_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    LookupError,
+    TypeError,
+    AttributeError,
+    ImportError,
+    yaml.YAMLError,
+    FastMCPError,
+)
+
+
+class JobOptions(TypedDict, total=False):
+    """Optional settings for a job run (the keyword arguments of JobRunner._execute_job)."""
+
+    persona: str
+    retry_config: RetryConfig | None
+    timeout_seconds: int
+
+
+class CliOptions(TypedDict, total=False):
+    """Optional settings for a Claude CLI run (the keyword arguments of JobRunner._run_with_claude_cli)."""
+
+    persona: str
+    timeout_seconds: int
 
 
 async def _load_yaml(path: Path | str) -> Any:
@@ -53,28 +88,22 @@ async def _dump_yaml(path: Path | str, data: Any, **kwargs: Any) -> None:
     await asyncio.to_thread(Path(path).write_text, text, encoding="utf-8")
 
 
-# Compact markers so these lists are not duplicate-code with skill auto-heal.
-_AUTH_MARKERS = (
-    "unauthorized|401|forbidden|403|token expired|authentication required|not authorized|permission denied|credentials"
-)
-_NETWORK_MARKERS = (
-    "no route to host|connection refused|network unreachable|timeout|dial tcp|"
-    "connection reset|eof|cannot connect|httpsconnectionpool"
-)
-_TIMEOUT_MARKERS = "timed out|deadline exceeded|context deadline"
-
-
-def _marker_hit(text: str, markers: str) -> bool:
-    return any(part in text for part in markers.split("|"))
-
-
 def _cron_session_name(skill: str) -> str:
     now = datetime.now().astimezone()
     safe_skill = skill.replace("/", "-")
     return f"cron-{safe_skill}-{now.strftime('%Y%m%d')}-{now.strftime('%H%M%S')}"
 
 
-def _fresh_outcome() -> dict:
+class JobOutcome(TypedDict):
+    """The result of running a job, including its retry bookkeeping."""
+
+    success: bool
+    error: str | None
+    output: str | None
+    retry: dict[str, Any]
+
+
+def _fresh_outcome() -> JobOutcome:
     return {
         "success": False,
         "error": None,
@@ -139,7 +168,7 @@ def _safe_notify(callback) -> None:
         logger.debug("Suppressed error: %s", exc)
 
 
-def _notify_finished(job_name: str, skill: str, outcome: dict, started: float) -> None:
+def _notify_finished(job_name: str, skill: str, outcome: JobOutcome, started: float) -> None:
     if outcome["success"]:
         notify_cron_job_completed(job_name, skill, (time.time() - started))
         return
@@ -201,10 +230,11 @@ def _write_claude_log(log_file: Path, meta: dict, output, err):
             handle.write(f"\n=== STDERR ===\n{err}\n")
 
 
-class JobRunner:  # pylint: disable=too-few-public-methods
+class JobRunner:
     """Cron job steps composed into CronScheduler.
 
-    Protected helpers only; CronScheduler is the public type.
+    CronScheduler is the public type; execute_job and run_skill are the entry points for other callers, the
+    protected helpers are the steps they are built from.
     """
 
     config: "SchedulerConfig"
@@ -273,16 +303,7 @@ class JobRunner:  # pylint: disable=too-few-public-methods
         Returns:
             Failure type: "auth", "network", "timeout", or "unknown"
         """
-        if not error_text:
-            return "unknown"
-        lowered = error_text.lower()
-        if _marker_hit(lowered, _AUTH_MARKERS):
-            return "auth"
-        if _marker_hit(lowered, _NETWORK_MARKERS):
-            return "network"
-        if _marker_hit(lowered, _TIMEOUT_MARKERS):
-            return "timeout"
-        return "unknown"
+        return classify_failure(error_text)
 
     async def _apply_remediation(self, failure_type: str, job_name: str) -> tuple[str | None, bool]:
         """Apply remediation based on failure type before retry.
@@ -356,29 +377,33 @@ class JobRunner:  # pylint: disable=too-few-public-methods
         """
         await self._execute_job(job_name, skill, inputs, notify)
 
-    async def _execute_job(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    async def run_skill(self, skill_name: str, inputs: dict, job_name: str | None = None) -> str:
+        """Run a skill directly (without the Claude CLI or retries) and return its output."""
+        return await self._run_skill(skill_name, inputs, job_name=job_name)
+
+    async def _execute_job(
         self,
         job_name: str,
         skill: str,
         inputs: dict,
         notify: list[str],
-        persona: str = "",
-        retry_config: RetryConfig | None = None,
-        timeout_seconds: int = 600,
+        **options: Unpack[JobOptions],
     ):
         """Execute a scheduled job with retry and auto-remediation support.
 
-        APScheduler and run_job_now call this parameter list.
+        APScheduler and run_job_now pass the options as keyword arguments.
 
         Args:
             job_name: Name of the cron job
             skill: Skill to execute
             inputs: Input parameters for the skill
             notify: Notification channels
-            persona: Optional persona to load
-            retry_config: Retry configuration (defaults to global config)
-            timeout_seconds: Maximum execution time in seconds (default 600 = 10 min)
+            options: persona (optional persona to load), retry_config (defaults to the global config) and
+                timeout_seconds (maximum execution time, default 600 = 10 min)
         """
+        persona = options.get("persona", "")
+        retry_config = options.get("retry_config")
+        timeout_seconds = options.get("timeout_seconds", 600)
         started = time.time()
         session_name = _cron_session_name(skill)
         self._announce_job(job_name, skill, persona, session_name)
@@ -396,14 +421,7 @@ class JobRunner:  # pylint: disable=too-few-public-methods
         _safe_notify(lambda: _notify_finished(job_name, skill, outcome, started))
         self._store_execution(job_name, skill, session_name, started, outcome)
         if notify and self.notification_callback:
-            await self._send_notifications(
-                job_name,
-                skill,
-                outcome["success"],
-                outcome["output"],
-                outcome["error"],
-                notify,
-            )
+            await self._send_notifications(job_name, skill, outcome, notify)
 
     def _announce_job(self, job_name, skill, persona, session_name):
         persona_info = f", persona: {persona}" if persona else ""
@@ -418,7 +436,7 @@ class JobRunner:  # pylint: disable=too-few-public-methods
             f"_execute_job called: job={job_name}, skill={skill}, persona={persona}, session={session_name}"
         )
 
-    async def _run_attempts(self, plan, request) -> dict:
+    async def _run_attempts(self, plan, request) -> JobOutcome:
         use_cli = self.config.execution_mode == "claude_cli"
         cli_path = shutil.which("claude") if use_cli else None
         outcome = _fresh_outcome()
@@ -486,7 +504,7 @@ class JobRunner:  # pylint: disable=too-few-public-methods
     async def _run_direct(self, skill, inputs, job_name):
         try:
             output = await self._run_skill(skill, inputs, job_name=job_name)
-        except Exception as exc:  # pylint: disable=broad-exception-caught
+        except SKILL_ERRORS as exc:
             # Skill failures stay inside the retry loop and must not kill cron.
             logger.exception("Job %s failed", job_name)
             return False, None, str(exc)
@@ -525,14 +543,13 @@ class JobRunner:  # pylint: disable=too-few-public-methods
             retry_info=retry_info,
         )
 
-    async def _run_with_claude_cli(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    async def _run_with_claude_cli(
         self,
         job_name: str,
         skill: str,
         inputs: dict,
         session_name: str,
-        persona: str = "",
-        timeout_seconds: int = 600,
+        **options: Unpack[CliOptions],
     ) -> tuple[bool, str | None, str | None]:
         """Run a skill using Claude CLI for AI-powered execution.
 
@@ -541,12 +558,14 @@ class JobRunner:  # pylint: disable=too-few-public-methods
             skill: Skill name to execute
             inputs: Input parameters for the skill
             session_name: Session name for logging
-            persona: Optional persona to load before executing
-            timeout_seconds: Maximum execution time in seconds (default 600 = 10 min)
+            options: persona (optional persona to load before executing) and timeout_seconds (maximum
+                execution time, default 600 = 10 min)
 
         Returns:
             Tuple of (success, output, error_message)
         """
+        persona = options.get("persona", "")
+        timeout_seconds = options.get("timeout_seconds", 600)
         prompt = _claude_job_prompt(job_name, skill, inputs, session_name, persona)
         log_dir = Path.home() / ".config" / "aa-workflow" / "cron_logs"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -601,11 +620,6 @@ class JobRunner:  # pylint: disable=too-few-public-methods
             inputs: Input parameters for the skill.
             job_name: Name of the cron job (for source tracking).
         """
-        # Lazy import: skill_engine must not load while the scheduler module imports.
-        from .skill_engine import (  # pylint: disable=import-outside-toplevel
-            SkillExecutor,
-        )
-
         skill_file = SKILLS_DIR / f"{skill_name}.yaml"
         if not skill_file.exists():
             raise FileNotFoundError(f"Skill not found: {skill_name}")
@@ -623,18 +637,20 @@ class JobRunner:  # pylint: disable=too-few-public-methods
         )
         return await executor.execute()
 
-    async def _send_notifications(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    async def _send_notifications(
         self,
         job_name: str,
         skill: str,
-        success: bool,
-        output: str | None,
-        error: str | None,
+        outcome: JobOutcome,
         notify_channels: list[str],
     ):
         """Send notifications for job completion.
 
-        Callers, including tests, pass this positional parameter list.
+        Args:
+            job_name: Name of the cron job
+            skill: Skill that ran
+            outcome: The job's result (success flag, output and error)
+            notify_channels: Channels to notify
         """
         if not self.notification_callback:
             return
@@ -642,9 +658,9 @@ class JobRunner:  # pylint: disable=too-few-public-methods
             await self.notification_callback(
                 job_name=job_name,
                 skill=skill,
-                success=success,
-                output=output,
-                error=error,
+                success=outcome["success"],
+                output=outcome["output"],
+                error=outcome["error"],
                 channels=notify_channels,
             )
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
