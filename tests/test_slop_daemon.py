@@ -65,7 +65,7 @@ async def test_stats_and_status_report_scan_progress(daemon):
     status = await daemon.get_service_status()
     assert status["scan_count"] == 1
     assert status["scan_in_progress"] is False
-    assert status["last_scan_time"]
+    assert status["last_scan_time"].endswith("+00:00")
     assert status["loops"] == {"loops": {}}
 
 

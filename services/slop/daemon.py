@@ -29,7 +29,7 @@ import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from services.base.daemon import BaseDaemon
@@ -254,7 +254,7 @@ class SlopDaemon(SleepWakeAwareDaemon, DaemonDBusBase, BaseDaemon):
             return
 
         self._scan.in_progress = True
-        self._scan.last_time = datetime.now()
+        self._scan.last_time = datetime.now(tz=timezone.utc)
         self._scan.count += 1
 
         logger.info("Starting analysis #%s", self._scan.count)
