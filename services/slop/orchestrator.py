@@ -25,14 +25,31 @@ Usage:
 
 import asyncio
 import logging
-from typing import Optional
+from dataclasses import dataclass
 
-from services.base.ai_router import get_ai_router
+from services.base.ai_router import AIModelRouter, get_ai_router
 from services.slop.database import SlopDatabase
 from services.slop.external_tools import ExternalTools
 from services.slop.loops import LOOP_CONFIGS, PRIORITY_ORDER, AnalysisLoop, LoopResult
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _Services:
+    """The collaborators shared by every loop."""
+
+    db: SlopDatabase
+    ai_router: AIModelRouter
+    external_tools: ExternalTools
+
+
+@dataclass
+class _RunState:
+    """Lifecycle flags of the orchestrator."""
+
+    running: bool = False
+    initialized: bool = False
 
 
 class SlopOrchestrator:
@@ -45,9 +62,9 @@ class SlopOrchestrator:
     def __init__(
         self,
         max_parallel: int = 3,
-        db_path: Optional[str] = None,
-        preferred_backend: Optional[str] = None,
-        codebase_path: Optional[str] = None,
+        db_path: str | None = None,
+        preferred_backend: str | None = None,
+        codebase_path: str | None = None,
     ):
         """
         Initialize the orchestrator.
@@ -62,51 +79,50 @@ class SlopOrchestrator:
         self.codebase_path = codebase_path or "."
 
         self._semaphore = asyncio.Semaphore(max_parallel)
-        self._db = SlopDatabase(db_path)
-        self._ai_router = get_ai_router(preferred_backend)
-        self._external_tools = ExternalTools()
+        self._services = _Services(
+            db=SlopDatabase(db_path),
+            ai_router=get_ai_router(preferred_backend),
+            external_tools=ExternalTools(),
+        )
 
         # Initialize loops
         self._loops: dict[str, AnalysisLoop] = {}
         self._loop_results: dict[str, LoopResult] = {}
-        self._running = False
-        self._initialized = False
+        self._state = _RunState()
 
     async def initialize(self):
         """Initialize the orchestrator and database."""
-        if self._initialized:
+        if self._state.initialized:
             return
 
         # Initialize database
-        await self._db.initialize()
+        await self._services.db.initialize()
 
         # Check AI router availability
-        available = await self._ai_router.check_availability()
+        available = await self._services.ai_router.check_availability()
         available_backends = [k for k, v in available.items() if v]
         if not available_backends:
             logger.warning("No LLM backends available - analysis will fail")
         else:
-            logger.info(f"Available LLM backends: {available_backends}")
+            logger.info("Available LLM backends: %s", available_backends)
 
         # Check external tools
-        tools_available = await self._external_tools.check_availability()
+        tools_available = await self._services.external_tools.check_availability()
         available_tools = [k for k, v in tools_available.items() if v]
-        logger.info(f"Available external tools: {available_tools}")
+        logger.info("Available external tools: %s", available_tools)
 
         # Initialize all named loops
         for name, config in LOOP_CONFIGS.items():
             self._loops[name] = AnalysisLoop(
                 name=name,
                 config=config,
-                db=self._db,
-                ai_router=self._ai_router,
-                external_tools=self._external_tools,
+                db=self._services.db,
+                ai_router=self._services.ai_router,
+                external_tools=self._services.external_tools,
             )
 
-        self._initialized = True
-        logger.info(
-            f"Orchestrator initialized with {len(self._loops)} loops, max {self.max_parallel} parallel"
-        )
+        self._state.initialized = True
+        logger.info("Orchestrator initialized with %d loops, max %d parallel", len(self._loops), self.max_parallel)
 
     async def run_all(self, parallel: bool = True) -> dict[str, LoopResult]:
         """
@@ -118,77 +134,67 @@ class SlopOrchestrator:
         Returns:
             Dict mapping loop name to result
         """
-        if not self._initialized:
+        if not self._state.initialized:
             await self.initialize()
 
-        self._running = True
+        self._state.running = True
         self._loop_results = {}
 
-        logger.info(
-            f"Starting all loops (parallel={parallel}, max={self.max_parallel})"
-        )
+        logger.info("Starting all loops (parallel=%s, max=%d)", parallel, self.max_parallel)
 
         try:
             if parallel:
                 # Run with semaphore limiting concurrency
-                tasks = []
-                for name in PRIORITY_ORDER:
-                    if name in self._loops:
-                        task = asyncio.create_task(
-                            self._run_with_semaphore(name),
-                            name=f"loop-{name}",
-                        )
-                        tasks.append(task)
+                names = [name for name in PRIORITY_ORDER if name in self._loops]
+                tasks = [asyncio.create_task(self._run_with_semaphore(name), name=f"loop-{name}") for name in names]
 
                 # Wait for all to complete
                 results = await asyncio.gather(*tasks, return_exceptions=True)
 
-                # Process results
-                for i, name in enumerate(PRIORITY_ORDER):
-                    if name in self._loops:
-                        result = results[i] if i < len(results) else None
-                        if isinstance(result, Exception):
-                            logger.error(f"Loop {name} raised exception: {result}")
-                            self._loop_results[name] = LoopResult(
-                                loop_name=name,
-                                status="error",
-                                iterations=0,
-                                max_iterations=self._loops[name].max_iterations,
-                                findings_count=0,
-                                duration_ms=0,
-                                error=str(result),
-                            )
-                        elif isinstance(result, LoopResult):
-                            self._loop_results[name] = result
+                # Process results (one per started loop, in the same order)
+                for name, result in zip(names, results):
+                    if isinstance(result, Exception):
+                        logger.error("Loop %s raised exception: %s", name, result)
+                        self._loop_results[name] = self._error_result(name, result)
+                    elif isinstance(result, LoopResult):
+                        self._loop_results[name] = result
             else:
                 # Sequential execution
                 for name in PRIORITY_ORDER:
                     if name in self._loops:
-                        result = await self._loops[name].run(
-                            codebase_path=self.codebase_path
-                        )
+                        result = await self._loops[name].run(codebase_path=self.codebase_path)
                         self._loop_results[name] = result
 
         finally:
-            self._running = False
+            self._state.running = False
 
         # Log summary
         total_findings = sum(r.findings_count for r in self._loop_results.values())
-        logger.info(f"All loops completed: {total_findings} total findings")
+        logger.info("All loops completed: %d total findings", total_findings)
 
         return self._loop_results
+
+    def _error_result(self, name: str, error: BaseException) -> LoopResult:
+        """Build the result recorded for a loop that raised instead of returning."""
+        return LoopResult(
+            loop_name=name,
+            status="error",
+            iterations=0,
+            max_iterations=self._loops[name].max_iterations,
+            findings_count=0,
+            duration_ms=0,
+            error=str(error),
+        )
 
     async def _run_with_semaphore(self, loop_name: str) -> LoopResult:
         """Run a single loop, respecting semaphore."""
         async with self._semaphore:
-            logger.debug(f"Acquired semaphore for loop {loop_name}")
+            logger.debug("Acquired semaphore for loop %s", loop_name)
             result = await self._loops[loop_name].run(codebase_path=self.codebase_path)
-            logger.debug(f"Released semaphore for loop {loop_name}")
+            logger.debug("Released semaphore for loop %s", loop_name)
             return result
 
-    async def run_specific(
-        self, loop_names: list[str], parallel: bool = True
-    ) -> dict[str, LoopResult]:
+    async def run_specific(self, loop_names: list[str], parallel: bool = True) -> dict[str, LoopResult]:
         """
         Run specific loops by name.
 
@@ -199,50 +205,37 @@ class SlopOrchestrator:
         Returns:
             Dict mapping loop name to result
         """
-        if not self._initialized:
+        if not self._state.initialized:
             await self.initialize()
 
         # Validate loop names
         valid_names = [n for n in loop_names if n in self._loops]
         if not valid_names:
-            logger.warning(f"No valid loop names in {loop_names}")
+            logger.warning("No valid loop names in %s", loop_names)
             return {}
 
-        self._running = True
+        self._state.running = True
         results = {}
 
-        logger.info(f"Starting loops: {valid_names}")
+        logger.info("Starting loops: %s", valid_names)
 
         try:
             if parallel:
-                tasks = [
-                    asyncio.create_task(self._run_with_semaphore(name))
-                    for name in valid_names
-                ]
+                tasks = [asyncio.create_task(self._run_with_semaphore(name)) for name in valid_names]
                 task_results = await asyncio.gather(*tasks, return_exceptions=True)
 
                 for i, name in enumerate(valid_names):
                     result = task_results[i]
-                    if isinstance(result, Exception):
-                        results[name] = LoopResult(
-                            loop_name=name,
-                            status="error",
-                            iterations=0,
-                            max_iterations=self._loops[name].max_iterations,
-                            findings_count=0,
-                            duration_ms=0,
-                            error=str(result),
-                        )
-                    else:
+                    if isinstance(result, LoopResult):
                         results[name] = result
+                    else:
+                        results[name] = self._error_result(name, result)
             else:
                 for name in valid_names:
-                    results[name] = await self._loops[name].run(
-                        codebase_path=self.codebase_path
-                    )
+                    results[name] = await self._loops[name].run(codebase_path=self.codebase_path)
 
         finally:
-            self._running = False
+            self._state.running = False
 
         # Update stored results
         self._loop_results.update(results)
@@ -260,7 +253,7 @@ class SlopOrchestrator:
             True if stop was requested, False if loop not found
         """
         if loop_name not in self._loops:
-            logger.warning(f"Unknown loop: {loop_name}")
+            logger.warning("Unknown loop: %s", loop_name)
             return False
 
         await self._loops[loop_name].stop()
@@ -289,13 +282,13 @@ class SlopOrchestrator:
                 loops_status[name]["last_result"] = result.to_dict()
 
         return {
-            "running": self._running,
+            "running": self._state.running,
             "max_parallel": self.max_parallel,
             "loops": loops_status,
             "priority_order": PRIORITY_ORDER,
         }
 
-    def get_loop_status(self, loop_name: str) -> Optional[dict]:
+    def get_loop_status(self, loop_name: str) -> dict | None:
         """Get status of a specific loop."""
         if loop_name not in self._loops:
             return None
@@ -303,9 +296,9 @@ class SlopOrchestrator:
 
     async def get_findings(
         self,
-        loop_name: Optional[str] = None,
-        severity: Optional[str] = None,
-        status: Optional[str] = None,
+        loop_name: str | None = None,
+        severity: str | None = None,
+        status: str | None = None,
         limit: int = 100,
     ) -> list[dict]:
         """
@@ -328,30 +321,30 @@ class SlopOrchestrator:
         if status:
             filters["status"] = status
 
-        return await self._db.get_findings(filters=filters, limit=limit)
+        return await self._services.db.get_findings(filters=filters, limit=limit)
 
     async def get_stats(self) -> dict:
         """Get statistics from database."""
-        return await self._db.get_stats()
+        return await self._services.db.get_stats()
 
     async def acknowledge_finding(self, finding_id: str) -> bool:
         """Mark a finding as acknowledged."""
-        return await self._db.update_status(finding_id, "acknowledged")
+        return await self._services.db.update_status(finding_id, "acknowledged")
 
     async def mark_false_positive(self, finding_id: str) -> bool:
         """Mark a finding as false positive."""
-        return await self._db.update_status(finding_id, "false_positive")
+        return await self._services.db.update_status(finding_id, "false_positive")
 
     async def mark_fixed(self, finding_id: str) -> bool:
         """Mark a finding as fixed."""
-        return await self._db.update_status(finding_id, "fixed")
+        return await self._services.db.update_status(finding_id, "fixed")
 
     @property
     def is_running(self) -> bool:
         """Whether any loops are currently running."""
-        return self._running
+        return self._state.running
 
     @property
     def database(self) -> SlopDatabase:
         """Get the database instance."""
-        return self._db
+        return self._services.db
