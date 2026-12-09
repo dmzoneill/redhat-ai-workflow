@@ -32,6 +32,7 @@ import logging
 import os
 import shutil
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, ClassVar
@@ -39,9 +40,9 @@ from typing import Any, ClassVar
 logger = logging.getLogger(__name__)
 
 
-# Failures a backend call or its response can raise. They are turned into a failed LLMResponse so one bad
-# backend doesn't stop the caller; programming errors outside this set are not swallowed.
-ANALYSIS_ERRORS: tuple[type[Exception], ...] = (
+# Failures that running a program or reading its output can raise. Callers log them and carry on, so one
+# bad program doesn't stop the others; programming errors outside this set are not swallowed.
+RUNTIME_ERRORS: tuple[type[Exception], ...] = (
     OSError,
     RuntimeError,
     ValueError,
@@ -50,10 +51,101 @@ ANALYSIS_ERRORS: tuple[type[Exception], ...] = (
     AttributeError,
 )
 
+CACHE_TTL_SECONDS = 300  # 5 minutes
 
-def _utcnow() -> datetime:
+
+def utcnow() -> datetime:
     """Return the current time as a timezone-aware UTC datetime."""
     return datetime.now(tz=timezone.utc)
+
+
+async def probe_command(name: str, command: Sequence[str], timeout: float) -> tuple[str, bool]:
+    """
+    Run a version-check command and report whether it succeeded.
+
+    Args:
+        name: Name used in the result and in log messages
+        command: The command line to run
+        timeout: Seconds to wait for it to finish
+
+    Returns:
+        (name, True) if the command exited with status 0, else (name, False)
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=timeout)
+
+        available = proc.returncode == 0
+        if available:
+            logger.debug("%s: available", name)
+        else:
+            logger.debug("%s: check failed (exit code %s)", name, proc.returncode)
+        return name, available
+
+    except asyncio.TimeoutError:
+        logger.debug("%s: check timed out", name)
+        return name, False
+    except RUNTIME_ERRORS as e:
+        logger.debug("%s: check error - %s", name, e)
+        return name, False
+
+
+class AvailabilityChecker:
+    """
+    Base for classes that cache which named programs are available.
+
+    Subclasses say what to check (names_to_check) and how to check one name (check_one);
+    check_availability runs the checks in parallel and caches the result.
+    """
+
+    def __init__(self) -> None:
+        """Start with an empty availability cache."""
+        self._availability_cache: dict[str, bool] = {}
+        self._cache_time: datetime | None = None
+        self._cache_ttl_seconds = CACHE_TTL_SECONDS
+
+    def names_to_check(self) -> Iterable[str]:
+        """Return the names of everything whose availability is checked."""
+        raise NotImplementedError
+
+    async def check_one(self, name: str) -> tuple[str, bool]:
+        """Check one name and return (name, available)."""
+        raise NotImplementedError
+
+    async def check_availability(self, force_refresh: bool = False) -> dict[str, bool]:
+        """
+        Check which programs are available, using a cache that expires after a few minutes.
+
+        Args:
+            force_refresh: Force refresh of cached availability
+
+        Returns:
+            Dict mapping name to availability status
+        """
+        # Check cache
+        if not force_refresh and self._cache_time:
+            age = (utcnow() - self._cache_time).total_seconds()
+            if age < self._cache_ttl_seconds:
+                return self._availability_cache.copy()
+
+        # Run the checks in parallel
+        check_results = await asyncio.gather(*(self.check_one(name) for name in self.names_to_check()))
+        results = dict(check_results)
+
+        # Update cache
+        self._availability_cache = results
+        self._cache_time = utcnow()
+
+        return results
+
+
+# Failures a backend call or its response can raise. They are turned into a failed LLMResponse so one bad
+# backend doesn't stop the caller; programming errors outside this set are not swallowed.
+ANALYSIS_ERRORS = RUNTIME_ERRORS
 
 
 class LLMUnavailableError(Exception):
@@ -81,7 +173,7 @@ class LLMResponse(_LLMResponseCore):
     latency_ms: int = 0
     success: bool = True
     error: str | None = None
-    timestamp: datetime = field(default_factory=_utcnow)
+    timestamp: datetime = field(default_factory=utcnow)
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -128,7 +220,7 @@ If no issues found, return: {"findings": [], "done": true}
 """
 
 
-class AIModelRouter:
+class AIModelRouter(AvailabilityChecker):
     """
     Route AI requests to LLM backends.
 
@@ -174,12 +266,14 @@ class AIModelRouter:
         Args:
             preferred_backend: Preferred backend name (will try this first)
         """
+        super().__init__()
         self.preferred_backend = preferred_backend
-        self._availability_cache: dict[str, bool] = {}
-        self._cache_time: datetime | None = None
-        self._cache_ttl_seconds = 300  # 5 minutes
 
-    async def _check_backend(self, name: str) -> tuple[str, bool]:
+    def names_to_check(self) -> list[str]:
+        """Return the names of the backends whose availability is checked."""
+        return list(self.BACKENDS)
+
+    async def check_one(self, name: str) -> tuple[str, bool]:
         """Check whether one backend's CLI exists and answers its version check."""
         check_cmd = self.BACKENDS[name]["check_cmd"]
 
@@ -188,53 +282,7 @@ class AIModelRouter:
             logger.debug("%s: command not found", name)
             return name, False
 
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *check_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            await asyncio.wait_for(proc.communicate(), timeout=10)
-
-            available = proc.returncode == 0
-            if available:
-                logger.debug("%s: available", name)
-            else:
-                logger.debug("%s: check failed (exit code %s)", name, proc.returncode)
-            return name, available
-
-        except asyncio.TimeoutError:
-            logger.debug("%s: check timed out", name)
-            return name, False
-        except ANALYSIS_ERRORS as e:
-            logger.debug("%s: check error - %s", name, e)
-            return name, False
-
-    async def check_availability(self, force_refresh: bool = False) -> dict[str, bool]:
-        """
-        Check which LLM backends are available.
-
-        Args:
-            force_refresh: Force refresh of cached availability
-
-        Returns:
-            Dict mapping backend name to availability status
-        """
-        # Check cache
-        if not force_refresh and self._cache_time:
-            age = (_utcnow() - self._cache_time).total_seconds()
-            if age < self._cache_ttl_seconds:
-                return self._availability_cache.copy()
-
-        # Run the checks in parallel
-        check_results = await asyncio.gather(*(self._check_backend(name) for name in self.BACKENDS))
-        results = dict(check_results)
-
-        # Update cache
-        self._availability_cache = results
-        self._cache_time = _utcnow()
-
-        return results
+        return await probe_command(name, check_cmd, timeout=10)
 
     async def get_best_backend(self) -> str:
         """
