@@ -294,18 +294,18 @@
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",
-    "@types/node": "^26.6.11",
-    "@types/vscode": "^1.146.0",
+    "@types/node": "^26.6.12",
+    "@types/vscode": "^1.150.0",
     "@types/ws": "^8.18.2",
-    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/eslint-plugin": "^8.75.0",
     "@typescript-eslint/parser": "^8.65.0",
     "eslint": "^10.16.0",
     "typescript": "^7.0.2"
   },
   "dependencies": {
     "dbus-next": "^0.10.2",
-    "js-yaml": "^5.5.0",
-    "ws": "^8.23.1"
+    "js-yaml": "^5.6.0",
+    "ws": "^8.23.2"
   },
   "overrides": {
     "form-data": "2.5.6",
