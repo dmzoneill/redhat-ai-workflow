@@ -1,6 +1,7 @@
 """Tests for tool_modules/aa_performance/src/tools_basic.py."""
 
 import json
+from contextlib import ExitStack
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tool_modules.aa_performance.src import tools_basic
+
+_QUARTER_INFO = (2026, 4, date(2026, 10, 1), date(2026, 12, 31), 15)
 
 
 def _make_fake_engine(tmp_path: Path) -> MagicMock:
@@ -67,6 +70,24 @@ def _get_registered_tools() -> dict[str, Any]:
     return registered
 
 
+def _patch_perf_env(tmp_path: Path, engine: MagicMock) -> tuple[ExitStack, list[str]]:
+    """Patch performance dependencies and record asyncio.to_thread calls."""
+    calls: list[str] = []
+    real_to_thread = tools_basic.asyncio.to_thread
+
+    async def spy_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(func.__name__)
+        return await real_to_thread(func, *args, **kwargs)
+
+    stack = ExitStack()
+    stack.enter_context(patch.object(tools_basic, "get_quarter_info", return_value=_QUARTER_INFO))
+    stack.enter_context(patch.object(tools_basic, "ScoringEngine", return_value=engine))
+    stack.enter_context(patch.object(tools_basic, "get_performance_dir", return_value=tmp_path))
+    stack.enter_context(patch.object(tools_basic, "QuestionManager", return_value=_make_fake_question_mgr()))
+    stack.enter_context(patch.object(tools_basic.asyncio, "to_thread", side_effect=spy_to_thread))
+    return stack, calls
+
+
 @pytest.mark.asyncio
 async def test_log_activity_uses_to_thread_for_read_and_write(tmp_path: Path) -> None:
     """performance_log_activity should read and write daily JSON via asyncio.to_thread."""
@@ -86,22 +107,9 @@ async def test_log_activity_uses_to_thread_for_read_and_write(tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    calls: list[str] = []
-    real_to_thread = tools_basic.asyncio.to_thread
-
-    async def spy_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
-        calls.append(func.__name__)
-        return await real_to_thread(func, *args, **kwargs)
-
     tools = _get_registered_tools()
-    with (
-        patch.object(
-            tools_basic, "get_quarter_info", return_value=(2026, 4, date(2026, 10, 1), date(2026, 12, 31), 15)
-        ),
-        patch.object(tools_basic, "ScoringEngine", return_value=engine),
-        patch.object(tools_basic, "QuestionManager", return_value=_make_fake_question_mgr()),
-        patch.object(tools_basic.asyncio, "to_thread", side_effect=spy_to_thread),
-    ):
+    stack, calls = _patch_perf_env(tmp_path, engine)
+    with stack:
         result = await tools["performance_log_activity"]("mentorship", "Paired with new hire", points=5)
 
     assert "_read_json_file" in calls
@@ -129,21 +137,9 @@ async def test_history_and_highlights_use_to_thread(tmp_path: Path) -> None:
     )
     (engine.daily_dir / "2026-10-01.json").write_text("{broken json", encoding="utf-8")
 
-    calls: list[str] = []
-    real_to_thread = tools_basic.asyncio.to_thread
-
-    async def spy_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
-        calls.append(func.__name__)
-        return await real_to_thread(func, *args, **kwargs)
-
     tools = _get_registered_tools()
-    with (
-        patch.object(
-            tools_basic, "get_quarter_info", return_value=(2026, 4, date(2026, 10, 1), date(2026, 12, 31), 15)
-        ),
-        patch.object(tools_basic, "ScoringEngine", return_value=engine),
-        patch.object(tools_basic.asyncio, "to_thread", side_effect=spy_to_thread),
-    ):
+    stack, calls = _patch_perf_env(tmp_path, engine)
+    with stack:
         history = await tools["performance_history"](days=5)
         highlights = await tools["performance_highlights"](period="week")
 
@@ -157,23 +153,9 @@ async def test_history_and_highlights_use_to_thread(tmp_path: Path) -> None:
 async def test_export_writes_markdown_via_to_thread_and_supports_json(tmp_path: Path) -> None:
     """performance_export should write markdown report via asyncio.to_thread and support json output."""
     engine = _make_fake_engine(tmp_path)
-    calls: list[str] = []
-    real_to_thread = tools_basic.asyncio.to_thread
-
-    async def spy_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
-        calls.append(func.__name__)
-        return await real_to_thread(func, *args, **kwargs)
-
     tools = _get_registered_tools()
-    with (
-        patch.object(
-            tools_basic, "get_quarter_info", return_value=(2026, 4, date(2026, 10, 1), date(2026, 12, 31), 15)
-        ),
-        patch.object(tools_basic, "ScoringEngine", return_value=engine),
-        patch.object(tools_basic, "get_performance_dir", return_value=tmp_path),
-        patch.object(tools_basic, "QuestionManager", return_value=_make_fake_question_mgr()),
-        patch.object(tools_basic.asyncio, "to_thread", side_effect=spy_to_thread),
-    ):
+    stack, calls = _patch_perf_env(tmp_path, engine)
+    with stack:
         md_res = await tools["performance_export"](output_format="markdown")
         json_res = await tools["performance_export"](output_format="json")
 
