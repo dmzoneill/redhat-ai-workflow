@@ -9,11 +9,14 @@ Provides:
 import asyncio
 import logging
 import platform
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 import yaml
+
+from tool_modules.common.errors import COMMON_ERRORS
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -23,6 +26,53 @@ logger = logging.getLogger(__name__)
 # Project paths
 PROJECT_DIR = Path(__file__).parent.parent.parent.parent
 MEMORY_DIR = PROJECT_DIR / "memory"
+
+# Recoverable failures across notification backends (I/O, subprocess, YAML, runtime/data errors).
+NOTIFICATION_ERRORS: tuple[type[Exception], ...] = (*COMMON_ERRORS, yaml.YAMLError)
+
+
+class NotifyOptions(TypedDict, total=False):
+    """Optional fields for job-completion notifications."""
+
+    output: str | None
+    error: str | None
+    channels: list[str] | None
+
+
+def _read_memory_notifications(notifications_file: Path) -> list[dict[str, Any]]:
+    """Load stored notifications synchronously from YAML."""
+    if not notifications_file.exists():
+        return []
+    with open(notifications_file, encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    return list(data.get("notifications", []))
+
+
+def _append_memory_notification(notifications_file: Path, entry: dict[str, Any]) -> None:
+    """Append one notification entry to the YAML log synchronously (keep last 100)."""
+    notifications = _read_memory_notifications(notifications_file)
+    notifications.append(entry)
+    notifications = notifications[-100:]
+    notifications_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(notifications_file, "w", encoding="utf-8") as handle:
+        yaml.dump(
+            {"notifications": notifications},
+            handle,
+            default_flow_style=False,
+        )
+
+
+def _format_job_message(skill: str, success: bool, output: str | None, error: str | None) -> str:
+    """Format the notification body for a completed scheduled job."""
+    if success:
+        message = f"✅ Skill `{skill}` completed successfully.\n\n"
+        if output:
+            return message + "\n".join(output.split("\n")[:10])
+        return message
+    message = f"❌ Skill `{skill}` failed.\n\n"
+    if error:
+        return message + f"Error: {error}"
+    return message
 
 
 class NotificationBackend:
@@ -48,6 +98,10 @@ class NotificationBackend:
         """
         raise NotImplementedError
 
+    def is_available(self) -> bool:
+        """Return whether this backend is configured and supported on the current host."""
+        return True
+
 
 class SlackNotificationBackend(NotificationBackend):
     """Send notifications via Slack."""
@@ -55,6 +109,10 @@ class SlackNotificationBackend(NotificationBackend):
     def __init__(self, server: "FastMCP | None" = None, config: dict | None = None):
         self.server = server
         self.config = config or {}
+
+    def is_available(self) -> bool:
+        """Return True when a FastMCP server and default Slack channel are configured."""
+        return bool(self.server and (self.config.get("default_channel") or self.config.get("self_dm_channel")))
 
     async def send(
         self,
@@ -91,10 +149,10 @@ class SlackNotificationBackend(NotificationBackend):
                     "message": formatted_message,
                 },
             )
-            logger.info(f"Slack notification sent to {channel}")
+            logger.info("Slack notification sent to %s", channel)
             return True
-        except Exception as e:
-            logger.error(f"Failed to send Slack notification: {e}")
+        except NOTIFICATION_ERRORS as e:
+            logger.error("Failed to send Slack notification: %s", e)
             return False
 
 
@@ -103,6 +161,10 @@ class DesktopNotificationBackend(NotificationBackend):
 
     def __init__(self):
         self.system = platform.system()
+
+    def is_available(self) -> bool:
+        """Return True on supported desktop operating systems (Linux and macOS)."""
+        return self.system in ("Linux", "Darwin")
 
     async def send(
         self,
@@ -118,13 +180,12 @@ class DesktopNotificationBackend(NotificationBackend):
         try:
             if self.system == "Linux":
                 return await self._send_linux(title, short_message, success)
-            elif self.system == "Darwin":
-                return await self._send_macos(title, short_message, success)
-            else:
-                logger.warning(f"Desktop notifications not supported on {self.system}")
-                return False
-        except Exception as e:
-            logger.error(f"Failed to send desktop notification: {e}")
+            if self.system == "Darwin":
+                return await self._send_macos(title, short_message)
+            logger.warning("Desktop notifications not supported on %s", self.system)
+            return False
+        except NOTIFICATION_ERRORS as e:
+            logger.error("Failed to send desktop notification: %s", e)
             return False
 
     async def _send_linux(self, title: str, message: str, success: bool) -> bool:
@@ -148,15 +209,13 @@ class DesktopNotificationBackend(NotificationBackend):
         await proc.wait()
         return proc.returncode == 0
 
-    async def _send_macos(self, title: str, message: str, success: bool) -> bool:
+    async def _send_macos(self, title: str, message: str) -> bool:
         """Send notification on macOS using osascript."""
         # Escape quotes in message
         escaped_title = title.replace('"', '\\"')
         escaped_message = message.replace('"', '\\"')
 
-        script = (
-            f'display notification "{escaped_message}" with title "{escaped_title}"'
-        )
+        script = f'display notification "{escaped_message}" with title "{escaped_title}"'
 
         proc = await asyncio.create_subprocess_exec(
             "osascript",
@@ -176,6 +235,10 @@ class MemoryNotificationBackend(NotificationBackend):
         self.memory_dir = memory_dir or MEMORY_DIR
         self.notifications_file = self.memory_dir / "state" / "notifications.yaml"
 
+    def is_available(self) -> bool:
+        """Memory logging is always available."""
+        return True
+
     async def send(
         self,
         title: str,
@@ -185,42 +248,20 @@ class MemoryNotificationBackend(NotificationBackend):
     ) -> bool:
         """Log notification to memory."""
         try:
-            # Load existing notifications
-            notifications = []
-            if self.notifications_file.exists():
-                with open(self.notifications_file, encoding="utf-8") as f:
-                    data = yaml.safe_load(f) or {}
-                    notifications = data.get("notifications", [])
-
-            # Add new notification
-            notifications.append(
-                {
-                    "timestamp": datetime.now().isoformat(),
-                    "title": title,
-                    "message": message[:500],  # Truncate for storage
-                    "success": success,
-                    "job_name": kwargs.get("job_name", ""),
-                    "skill": kwargs.get("skill", ""),
-                }
-            )
-
-            # Keep last 100 notifications
-            notifications = notifications[-100:]
-
-            # Save
-            self.notifications_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.notifications_file, "w", encoding="utf-8") as f:
-                yaml.dump(
-                    {"notifications": notifications},
-                    f,
-                    default_flow_style=False,
-                )
-
-            logger.debug(f"Notification logged to memory: {title}")
+            entry = {
+                "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+                "title": title,
+                "message": message[:500],  # Truncate for storage
+                "success": success,
+                "job_name": kwargs.get("job_name", ""),
+                "skill": kwargs.get("skill", ""),
+            }
+            await asyncio.to_thread(_append_memory_notification, self.notifications_file, entry)
+            logger.debug("Notification logged to memory: %s", title)
             return True
 
-        except Exception as e:
-            logger.error(f"Failed to log notification to memory: {e}")
+        except NOTIFICATION_ERRORS as e:
+            logger.error("Failed to log notification to memory: %s", e)
             return False
 
 
@@ -256,38 +297,25 @@ class NotificationEngine:
         job_name: str,
         skill: str,
         success: bool,
-        output: str | None = None,
-        error: str | None = None,
-        channels: list[str] | None = None,
-    ):
+        **options: Unpack[NotifyOptions],
+    ) -> dict[str, bool]:
         """Send notifications for a job completion.
 
         Args:
             job_name: Name of the completed job
             skill: Skill that was executed
             success: Whether the job succeeded
-            output: Job output (for success)
-            error: Error message (for failure)
-            channels: List of notification channels to use
+            **options: Optional keyword arguments:
+                output: Job output (for success)
+                error: Error message (for failure)
+                channels: List of notification channels to use
         """
-        if not channels:
-            channels = ["memory"]  # Always log to memory by default
-
-        # Build notification content
+        channels = options.get("channels") or ["memory"]  # Always log to memory by default
         title = f"Scheduled Job: {job_name}"
-        if success:
-            message = f"✅ Skill `{skill}` completed successfully.\n\n"
-            if output:
-                # Extract summary from output (first few lines)
-                lines = output.split("\n")[:10]
-                message += "\n".join(lines)
-        else:
-            message = f"❌ Skill `{skill}` failed.\n\n"
-            if error:
-                message += f"Error: {error}"
+        message = _format_job_message(skill, success, options.get("output"), options.get("error"))
 
         # Send to each channel
-        results = {}
+        results: dict[str, bool] = {}
         for channel in channels:
             backend = self.backends.get(channel)
             if backend:
@@ -300,11 +328,11 @@ class NotificationEngine:
                         skill=skill,
                     )
                     results[channel] = result
-                except Exception as e:
-                    logger.error(f"Notification to {channel} failed: {e}")
+                except NOTIFICATION_ERRORS as e:
+                    logger.error("Notification to %s failed: %s", channel, e)
                     results[channel] = False
             else:
-                logger.warning(f"Unknown notification channel: {channel}")
+                logger.warning("Unknown notification channel: %s", channel)
                 results[channel] = False
 
         return results
@@ -316,7 +344,7 @@ class NotificationEngine:
         channels: list[str],
         success: bool = True,
         **kwargs,
-    ):
+    ) -> dict[str, bool]:
         """Send a custom notification.
 
         Args:
@@ -326,7 +354,7 @@ class NotificationEngine:
             success: Whether this is a success notification
             **kwargs: Additional options passed to backends
         """
-        results = {}
+        results: dict[str, bool] = {}
         for channel in channels:
             backend = self.backends.get(channel)
             if backend:
@@ -338,13 +366,13 @@ class NotificationEngine:
                         **kwargs,
                     )
                     results[channel] = result
-                except Exception as e:
-                    logger.error(f"Notification to {channel} failed: {e}")
+                except NOTIFICATION_ERRORS as e:
+                    logger.error("Notification to %s failed: %s", channel, e)
                     results[channel] = False
 
         return results
 
-    def get_recent_notifications(self, limit: int = 20) -> list[dict]:
+    def get_recent_notifications(self, limit: int = 20) -> list[dict[str, Any]]:
         """Get recent notifications from memory log.
 
         Args:
@@ -358,13 +386,10 @@ class NotificationEngine:
             return []
 
         try:
-            if memory_backend.notifications_file.exists():
-                with open(memory_backend.notifications_file, encoding="utf-8") as f:
-                    data = yaml.safe_load(f) or {}
-                    notifications = data.get("notifications", [])
-                    return notifications[-limit:]
-        except Exception as e:
-            logger.error(f"Failed to read notifications: {e}")
+            notifications = _read_memory_notifications(memory_backend.notifications_file)
+            return notifications[-limit:]
+        except NOTIFICATION_ERRORS as e:
+            logger.error("Failed to read notifications: %s", e)
 
         return []
 
@@ -373,13 +398,20 @@ class NotificationEngine:
         return list(self.backends.keys())
 
 
+@dataclass
+class _Registry:
+    """Holds the global notification engine instance."""
+
+    engine: NotificationEngine | None = None
+
+
 # Global notification engine instance
-_notification_engine: NotificationEngine | None = None
+_REGISTRY = _Registry()
 
 
 def get_notification_engine() -> NotificationEngine | None:
     """Get the global notification engine instance."""
-    return _notification_engine
+    return _REGISTRY.engine
 
 
 def init_notification_engine(
@@ -387,26 +419,26 @@ def init_notification_engine(
     config: dict | None = None,
 ) -> NotificationEngine:
     """Initialize the global notification engine instance."""
-    global _notification_engine
-    _notification_engine = NotificationEngine(server=server, config=config)
-    return _notification_engine
+    _REGISTRY.engine = NotificationEngine(server=server, config=config)
+    return _REGISTRY.engine
+
+
+def reset_notification_engine() -> None:
+    """Clear the global notification engine instance."""
+    _REGISTRY.engine = None
 
 
 async def send_notification(
     job_name: str,
     skill: str,
     success: bool,
-    output: str | None = None,
-    error: str | None = None,
-    channels: list[str] | None = None,
-):
+    **options: Unpack[NotifyOptions],
+) -> None:
     """Convenience function to send notifications via global engine."""
-    if _notification_engine:
-        await _notification_engine.notify(
+    if _REGISTRY.engine:
+        await _REGISTRY.engine.notify(
             job_name=job_name,
             skill=skill,
             success=success,
-            output=output,
-            error=error,
-            channels=channels,
+            **options,
         )
