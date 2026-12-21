@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastmcp import FastMCP
 
 from tool_modules.aa_performance.src import tools_basic
 
@@ -167,3 +168,14 @@ async def test_export_writes_markdown_via_to_thread_and_supports_json(tmp_path: 
     parsed = json.loads(json_res[0].text)
     assert parsed["overall_percentage"] == 60
     assert parsed["questions"] == [{"id": "accomplishments"}]
+
+
+@pytest.mark.asyncio
+async def test_performance_export_preserves_format_schema_alias() -> None:
+    """MCP schema for performance_export keeps the public 'format' parameter name."""
+    mcp = FastMCP("test-performance")
+    tools_basic.register_performance_tools(mcp)
+    tool = await mcp.get_tool("performance_export")
+    assert tool is not None
+    assert "format" in tool.parameters.get("properties", {})
+    assert "output_format" not in tool.parameters.get("properties", {})

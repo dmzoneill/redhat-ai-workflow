@@ -19,11 +19,12 @@ Provides:
 import asyncio
 import json
 import logging
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from mcp.types import TextContent
+from pydantic import Field
 
 from server.tool_registry import ToolRegistry
 from tool_modules.common.errors import COMMON_ERRORS
@@ -47,9 +48,9 @@ _CATEGORY_MAPPING: dict[str, tuple[str, int]] = {
 }
 
 
-def _today_utc() -> date:
-    """Return the current UTC date."""
-    return datetime.now(tz=timezone.utc).date()
+def _today_local() -> date:
+    """Return the current local date, consistent with scoring_engine.py."""
+    return datetime.now().astimezone().date()
 
 
 def _read_json_file(path: Path) -> dict[str, Any]:
@@ -134,7 +135,7 @@ def _format_export_markdown(
     questions: list[dict[str, Any]],
 ) -> str:
     """Build the markdown export report for a quarter."""
-    now_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
     lines = [
         f"# Quarterly Performance Report - Q{quarter} {year}",
         "",
@@ -226,7 +227,7 @@ async def _performance_refresh(target_date: str = "") -> list[TextContent]:
                 )
             ]
     else:
-        dt = _today_utc()
+        dt = _today_local()
 
     year, quarter, _, _, day_of_quarter = get_quarter_info(dt)
     lines = [
@@ -253,7 +254,7 @@ async def _performance_backfill() -> list[TextContent]:
     year, quarter, start_date, _, _ = get_quarter_info()
     engine = ScoringEngine(year=year, quarter=quarter)
 
-    today = _today_utc()
+    today = _today_local()
     missing: list[date] = []
     current = start_date
     existing_files = {file.stem for file in engine.daily_dir.glob("*.json")}
@@ -292,7 +293,7 @@ async def _load_or_init_daily_data(daily_file: Path, today: date) -> dict[str, A
 
 def _build_manual_event(category: str, description: str, comp_id: str, points: int) -> dict[str, Any]:
     """Construct a manual activity event payload with a UTC timestamp."""
-    now_iso = datetime.now(tz=timezone.utc).isoformat()
+    now_iso = datetime.now().astimezone().isoformat()
     return {
         "id": f"manual:{category}:{now_iso}",
         "source": "manual",
@@ -325,9 +326,9 @@ async def _performance_log_activity(
 
     q_info = get_quarter_info()
     engine = ScoringEngine(year=q_info[0], quarter=q_info[1])
-    daily_file = engine.daily_dir / f"{_today_utc().isoformat()}.json"
+    daily_file = engine.daily_dir / f"{_today_local().isoformat()}.json"
 
-    data = await _load_or_init_daily_data(daily_file, _today_utc())
+    data = await _load_or_init_daily_data(daily_file, _today_local())
 
     data["events"].append(event)
     data["daily_points"][comp_id] = data["daily_points"].get(comp_id, 0) + actual_points
@@ -420,7 +421,7 @@ async def _performance_highlights(period: str = "week") -> list[TextContent]:
     year, quarter, start_date, _, _ = get_quarter_info()
     engine = ScoringEngine(year=year, quarter=quarter)
 
-    today = _today_utc()
+    today = _today_local()
     if period == "week":
         since = today - timedelta(days=7)
     elif period == "month":
@@ -504,7 +505,7 @@ async def _performance_question_add(
     question_mgr = QuestionManager(get_performance_dir(year, quarter))
 
     if not question_id:
-        question_id = f"custom_{datetime.now(tz=timezone.utc).strftime('%Y%m%d%H%M%S')}"
+        question_id = f"custom_{datetime.now().astimezone().strftime('%Y%m%d%H%M%S')}"
 
     cat_list = [category.strip() for category in categories.split(",")]
     question_mgr.add_question(
@@ -558,7 +559,9 @@ async def _performance_evaluate(question_id: str = "") -> list[TextContent]:
     return [TextContent(type="text", text="\n".join(lines))]
 
 
-async def _performance_export(output_format: str = "markdown") -> list[TextContent]:
+async def _performance_export(
+    output_format: Annotated[str, Field(alias="format")] = "markdown",
+) -> list[TextContent]:
     """Export quarterly performance report."""
     year, quarter, _, _, _ = get_quarter_info()
     engine = ScoringEngine(year=year, quarter=quarter)
