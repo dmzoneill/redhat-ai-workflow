@@ -1,20 +1,24 @@
 /**
  * Nonce generator for Content Security Policy
  *
- * Generates a random nonce string for use in CSP headers to allow
- * inline scripts in webviews.
+ * Generates a cryptographically random nonce string for use in CSP headers
+ * to allow inline scripts in webviews.
  */
 
+import * as crypto from "node:crypto";
+
+const NONCE_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const NONCE_LENGTH = 32;
+
 /**
- * Generate a random nonce string for CSP
+ * Generate a cryptographically random nonce string for CSP
  * @returns A 32-character random alphanumeric string
  */
 export function getNonce(): string {
   let text = "";
-  const possible =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  for (let i = 0; i < 32; i++) {
-    text += possible.charAt(Math.floor(Math.random() * possible.length));
+  for (let i = 0; i < NONCE_LENGTH; i++) {
+    text += NONCE_ALPHABET.charAt(crypto.randomInt(0, NONCE_ALPHABET.length));
   }
   return text;
 }
