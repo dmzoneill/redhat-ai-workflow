@@ -17,24 +17,19 @@ Usage:
 """
 
 import asyncio
+import importlib
 import importlib.util
 import logging
-from typing import TYPE_CHECKING, cast
+import traceback
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 
-if TYPE_CHECKING:
-    from fastmcp import Context, FastMCP
+from tool_modules.common.errors import COMMON_ERRORS
 
-logger = logging.getLogger(__name__)
-
-# Import protocol for validation
-# pylint: disable-next=wrong-import-position
-from .protocols import is_tool_module, validate_tool_module  # noqa: E402
-
-# Import shared path resolution utilities
-# pylint: disable-next=wrong-import-position
-from .tool_paths import (  # noqa: E402
+from .protocols import is_tool_module, validate_tool_module
+from .tool_paths import (
     PROJECT_DIR,
     TOOL_MODULES_DIR,
     TOOLS_BASIC_FILE,
@@ -45,12 +40,30 @@ from .tool_paths import (  # noqa: E402
     get_tools_file_path,
 )
 
+if TYPE_CHECKING:
+    from fastmcp import Context, FastMCP
+
+logger = logging.getLogger(__name__)
+
 PERSONAS_DIR = PROJECT_DIR / "personas"
+
+# Recoverable errors during dynamic module loading, tool toggling, and workspace/notification hooks.
+LOADER_ERRORS: tuple[type[Exception], ...] = (*COMMON_ERRORS, ImportError, yaml.YAMLError)
+
+
+@dataclass
+class _LoaderState:
+    """Module-level singleton state for cached tool modules and global loader."""
+
+    discovered_modules: set[str] | None = None
+    loader: "PersonaLoader | None" = None
+
+
+_STATE = _LoaderState()
 
 
 def discover_tool_modules() -> set[str]:
-    """
-    Dynamically discover available tool modules from the tool_modules directory.
+    """Dynamically discover available tool modules from the tool_modules directory.
 
     Scans for:
     - Base modules: aa_*/src/tools.py or aa_*/src/tools_basic.py or aa_*/src/tools_core.py
@@ -72,37 +85,25 @@ def discover_tool_modules() -> set[str]:
         if not module_dir.is_dir() or not module_dir.name.startswith("aa_"):
             continue
 
-        # Extract base name (e.g., "aa_git" -> "git")
-        base_name = module_dir.name[3:]  # Remove "aa_" prefix
+        base_name = module_dir.name[3:]
         src_dir = module_dir / "src"
-
         if not src_dir.exists():
             continue
 
-        # Check for tools files
         tools_py = src_dir / TOOLS_FILE
         tools_core_py = src_dir / TOOLS_CORE_FILE
         tools_basic_py = src_dir / TOOLS_BASIC_FILE
         tools_extra_py = src_dir / TOOLS_EXTRA_FILE
         tools_style_py = src_dir / TOOLS_STYLE_FILE
 
-        # Add base module if any tools file exists
         if tools_py.exists() or tools_core_py.exists() or tools_basic_py.exists():
             modules.add(base_name)
-
-        # Add _core variant if tools_core.py exists
         if tools_core_py.exists():
             modules.add(f"{base_name}_core")
-
-        # Add _basic variant if tools_basic.py exists
         if tools_basic_py.exists():
             modules.add(f"{base_name}_basic")
-
-        # Add _extra variant if tools_extra.py exists
         if tools_extra_py.exists():
             modules.add(f"{base_name}_extra")
-
-        # Add _style variant if tools_style.py exists
         if tools_style_py.exists():
             modules.add(f"{base_name}_style")
 
@@ -110,18 +111,11 @@ def discover_tool_modules() -> set[str]:
     return modules
 
 
-# Dynamically discovered tool modules (cached on first access)
-# pylint: disable-next=invalid-name
-_discovered_modules: set[str] | None = None
-
-
 def get_available_modules() -> set[str]:
     """Get available tool modules, discovering them if needed."""
-    # pylint: disable-next=global-statement
-    global _discovered_modules
-    if _discovered_modules is None:
-        _discovered_modules = discover_tool_modules()
-    return _discovered_modules
+    if _STATE.discovered_modules is None:
+        _STATE.discovered_modules = discover_tool_modules()
+    return _STATE.discovered_modules
 
 
 def is_valid_module(module_name: str) -> bool:
@@ -144,6 +138,38 @@ CORE_TOOLS = {
 }
 
 
+def _load_persona_context(persona_name: str, config: dict[str, Any]) -> str:
+    """Load persona markdown/inline instructions and optional persona_append."""
+    persona_ref = config.get("persona", "")
+    persona = ""
+
+    if persona_ref.endswith(".md"):
+        persona_path = PERSONAS_DIR.parent / persona_ref
+        if persona_path.exists():
+            persona = persona_path.read_text(encoding="utf-8")
+    elif persona_ref:
+        persona = persona_ref
+    else:
+        persona_file = PERSONAS_DIR / f"{persona_name}.md"
+        if persona_file.exists():
+            persona = persona_file.read_text(encoding="utf-8")
+
+    persona_append = config.get("persona_append", "")
+    if persona_append:
+        persona = persona + "\n" + persona_append
+
+    return persona
+
+
+def _emit_persona_failed(persona_name: str, reason: str) -> None:
+    """Best-effort toast notification when persona loading fails."""
+    try:
+        emitter = importlib.import_module("tool_modules.aa_workflow.src.notification_emitter")
+        emitter.notify_persona_failed(persona_name, reason)
+    except LOADER_ERRORS as exc:
+        logger.debug("Suppressed error: %s", exc)
+
+
 class PersonaLoader:
     """Manages dynamic persona/tool loading."""
 
@@ -151,21 +177,29 @@ class PersonaLoader:
         self.server = server
         self.current_persona: str = ""
         self.loaded_modules: set[str] = set()
-        self._tool_to_module: dict[str, str] = {}  # tool_name -> module_name
-        # Lock for thread-safe access to shared state
+        self._tool_to_module: dict[str, str] = {}
         self._state_lock = asyncio.Lock()
 
-    def load_persona_config(self, persona_name: str) -> dict | None:
+    @property
+    def tool_to_module(self) -> dict[str, str]:
+        """Return a copy of the tool-to-module mapping."""
+        return self._tool_to_module.copy()
+
+    def set_tool_module_map(self, tool_to_module: dict[str, str]) -> None:
+        """Replace the tool-to-module mapping (used during server startup)."""
+        self._tool_to_module = tool_to_module.copy()
+
+    def load_persona_config(self, persona_name: str) -> dict[str, Any] | None:
         """Load persona configuration from YAML file."""
         persona_file = PERSONAS_DIR / f"{persona_name}.yaml"
         if not persona_file.exists():
             return None
 
         try:
-            with open(persona_file, encoding="utf-8") as f:
-                return cast(dict, yaml.safe_load(f))
-        except (yaml.YAMLError, OSError) as e:
-            logger.error("Failed to load persona config %s: %s", persona_name, e)
+            with open(persona_file, encoding="utf-8") as handle:
+                return cast(dict[str, Any], yaml.safe_load(handle))
+        except (yaml.YAMLError, OSError) as exc:
+            logger.error("Failed to load persona config %s: %s", persona_name, exc)
             return None
 
     async def _load_tool_module(self, module_name: str) -> list[str]:
@@ -177,71 +211,51 @@ class PersonaLoader:
             return []
 
         try:
-            spec = importlib.util.spec_from_file_location(
-                f"aa_{module_name}_tools_dynamic", tools_file
-            )
+            spec = importlib.util.spec_from_file_location(f"aa_{module_name}_tools_dynamic", tools_file)
             if spec is None or spec.loader is None:
                 return []
 
             module = importlib.util.module_from_spec(spec)
-
-            # Get tool names before loading (Tool objects aren't hashable, so use names)
-            tools_before = {t.name for t in await self.server.list_tools()}
-
-            # Load the module (registers tools with server)
+            tools_before = {tool.name for tool in await self.server.list_tools()}
             spec.loader.exec_module(module)
 
-            # Validate module structure before calling register_tools
             if not is_tool_module(module):
-                logger.warning(
-                    "Module %s does not implement ToolModuleProtocol", module_name
-                )
+                logger.warning("Module %s does not implement ToolModuleProtocol", module_name)
                 return []
 
-            # Log any validation warnings (non-fatal)
-            validation_errors = validate_tool_module(module, module_name)
-            for error in validation_errors:
+            for error in validate_tool_module(module, module_name):
                 logger.warning("Tool module validation: %s", error)
 
             module.register_tools(self.server)
 
-            # Get tool names after loading
-            tools_after = {t.name for t in await self.server.list_tools()}
+            tools_after = {tool.name for tool in await self.server.list_tools()}
             new_tool_names = list(tools_after - tools_before)
 
-            # Track which tools came from this module (with lock for thread safety)
             async with self._state_lock:
                 for tool_name in new_tool_names:
                     self._tool_to_module[tool_name] = module_name
                 self.loaded_modules.add(module_name)
 
             logger.info("Loaded %s: %s tools", module_name, len(new_tool_names))
-
             return new_tool_names
 
-        # Best-effort: log and continue.
-        # pylint: disable-next=broad-exception-caught
-        except Exception as e:
-            logger.error("Error loading %s: %s", module_name, e)
+        except LOADER_ERRORS as exc:
+            logger.error("Error loading %s: %s", module_name, exc)
             return []
 
     async def _unload_module_tools(self, module_name: str) -> int:
         """Remove all tools from a specific module."""
         async with self._state_lock:
             tools_to_remove = [
-                name
-                for name, mod in self._tool_to_module.items()
-                if mod == module_name and name not in CORE_TOOLS
+                name for name, mod in self._tool_to_module.items() if mod == module_name and name not in CORE_TOOLS
             ]
 
             for tool_name in tools_to_remove:
                 try:
-                    self.server.remove_tool(tool_name)
+                    cast(Any, self.server).remove_tool(tool_name)
                     del self._tool_to_module[tool_name]
-                # Best-effort: log and continue.
-                # pylint: disable-next=broad-exception-caught
-                except Exception as e:
-                    logger.warning("Failed to remove tool %s: %s", tool_name, e)
+                except LOADER_ERRORS as exc:
+                    logger.warning("Failed to remove tool %s: %s", tool_name, exc)
 
             self.loaded_modules.discard(module_name)
 
@@ -256,12 +270,10 @@ class PersonaLoader:
             tool_name = tool.name if hasattr(tool, "name") else str(tool)
             if tool_name not in CORE_TOOLS:
                 try:
-                    self.server.remove_tool(tool_name)
+                    cast(Any, self.server).remove_tool(tool_name)
                     removed += 1
-                # Best-effort: log and continue.
-                # pylint: disable-next=broad-exception-caught
-                except Exception as e:
-                    logger.warning("Failed to remove %s: %s", tool_name, e)
+                except LOADER_ERRORS as exc:
+                    logger.warning("Failed to remove %s: %s", tool_name, exc)
 
         async with self._state_lock:
             self._tool_to_module.clear()
@@ -269,167 +281,97 @@ class PersonaLoader:
 
         return removed
 
-    # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
-    async def switch_persona(
+    async def _update_workspace_session(
         self,
         persona_name: str,
+        loaded_count: int,
         ctx: "Context",
-    ) -> dict:
-        """
-        Switch to a different persona, loading its tools.
-
-        This method is workspace-aware: it stores the persona in the
-        WorkspaceRegistry for the current workspace, allowing different
-        Cursor chats to have different active personas.
-
-        Args:
-            persona_name: Persona to switch to (e.g., "devops", "developer")
-            ctx: MCP Context for sending notifications and workspace identification
-
-        Returns:
-            dict with status, tools loaded, and persona info
-        """
-        # Load persona config
-        config = self.load_persona_config(persona_name)
-        if not config:
-            # Emit failure notification
-            try:
-                # pylint: disable-next=import-outside-toplevel
-                from tool_modules.aa_workflow.src.notification_emitter import (
-                    notify_persona_failed,
-                )
-
-                notify_persona_failed(persona_name, "Persona not found")
-            # Best-effort: log and continue.
-            # pylint: disable-next=broad-exception-caught
-            except Exception as exc:
-                logger.debug("Suppressed error: %s", exc)
-            return {
-                "success": False,
-                "error": f"Persona not found: {persona_name}",
-                "available": [f.stem for f in PERSONAS_DIR.glob("*.yaml")],
-            }
-
-        tool_modules = config.get("tools", [])
-
-        # Clear existing tools (except core)
-        removed = await self._clear_non_core_tools()
-        logger.info("Removed %s tools from previous persona", removed)
-
-        # Load new persona's tools
-        loaded_tools = []
-        for module_name in tool_modules:
-            if not is_valid_module(module_name):
-                logger.warning("Unknown module: %s", module_name)
-                continue
-
-            new_tools = await self._load_tool_module(module_name)
-            loaded_tools.extend(new_tools)
-
-        # Update global persona (for backward compatibility)
-        self.current_persona = persona_name
-
-        # Update workspace-specific persona
+    ) -> None:
+        """Update active session and persist workspace persona state."""
         try:
-            # pylint: disable-next=cyclic-import,import-outside-toplevel
-            from .workspace_state import WorkspaceRegistry, update_persona_tool_count
+            ws_mod = importlib.import_module("server.workspace_state")
+            workspace_state = await ws_mod.WorkspaceRegistry.get_for_ctx(ctx)
 
-            workspace_state = await WorkspaceRegistry.get_for_ctx(ctx)
-
-            # Get or create active session and update it directly
             session = workspace_state.get_active_session()
             if session:
-                # Update session directly (not via workspace property)
                 old_persona = session.persona
                 session.persona = persona_name
-                session.static_tool_count = len(loaded_tools)
+                session.static_tool_count = loaded_count
                 logger.info(
                     "Updated session %s: persona '%s' -> '%s', tools: %s",
                     session.session_id[:8],
                     old_persona,
                     persona_name,
-                    len(loaded_tools),
+                    loaded_count,
                 )
             else:
-                # No active session - create one with the new persona
                 session = workspace_state.create_session(persona=persona_name)
-                session.static_tool_count = len(loaded_tools)
+                session.static_tool_count = loaded_count
                 logger.info(
                     "Created session %s with persona '%s', tools: %s",
                     session.session_id[:8],
                     persona_name,
-                    len(loaded_tools),
+                    loaded_count,
                 )
 
-            workspace_state.clear_filter_cache()  # Clear NPU cache when persona changes
-
-            # Update the global persona tool count cache
-            update_persona_tool_count(persona_name, len(loaded_tools))
+            workspace_state.clear_filter_cache()
+            ws_mod.update_persona_tool_count(persona_name, loaded_count)
 
             logger.info(
                 "Set persona '%s' for workspace %s with %s tools",
                 persona_name,
                 workspace_state.workspace_uri,
-                len(loaded_tools),
+                loaded_count,
             )
-
-            # Persist to disk so UI can see the change
-            WorkspaceRegistry.save_to_disk()
-        # Best-effort: log and continue.
-        # pylint: disable-next=broad-exception-caught
-        except Exception as e:
-            logger.warning("Failed to update workspace state: %s", e)
-            # pylint: disable-next=import-outside-toplevel
-            import traceback
-
+            ws_mod.WorkspaceRegistry.save_to_disk()
+        except LOADER_ERRORS as exc:
+            logger.warning("Failed to update workspace state: %s", exc)
             logger.warning(traceback.format_exc())
 
-        # Notify client that tools changed
+    async def _notify_persona_change(
+        self,
+        persona_name: str,
+        loaded_count: int,
+        ctx: "Context",
+    ) -> None:
+        """Notify MCP client and UI toast emitter about a persona switch."""
         try:
             if ctx.session:
                 await ctx.session.send_tool_list_changed()
                 logger.info("Sent tool_list_changed notification")
-        # Best-effort: log and continue.
-        # pylint: disable-next=broad-exception-caught
-        except Exception as e:
-            logger.warning("Failed to send notification: %s", e)
+        except LOADER_ERRORS as exc:
+            logger.warning("Failed to send notification: %s", exc)
 
-        # Emit toast notification for persona load
         try:
-            # pylint: disable-next=import-outside-toplevel
-            from tool_modules.aa_workflow.src.notification_emitter import (
-                notify_persona_loaded,
-            )
+            emitter = importlib.import_module("tool_modules.aa_workflow.src.notification_emitter")
+            emitter.notify_persona_loaded(persona_name, loaded_count)
+        except LOADER_ERRORS as exc:
+            logger.debug("Failed to emit persona notification: %s", exc)
 
-            notify_persona_loaded(persona_name, len(loaded_tools))
-        # Best-effort: log and continue.
-        # pylint: disable-next=broad-exception-caught
-        except Exception as e:
-            logger.debug("Failed to emit persona notification: %s", e)
+    async def switch_persona(self, persona_name: str, ctx: "Context") -> dict[str, Any]:
+        """Switch to a different persona, loading its tools."""
+        config = self.load_persona_config(persona_name)
+        if not config:
+            _emit_persona_failed(persona_name, "Persona not found")
+            return {
+                "success": False,
+                "error": f"Persona not found: {persona_name}",
+                "available": [file.stem for file in PERSONAS_DIR.glob("*.yaml")],
+            }
 
-        # Load persona description
-        # Check if persona points to a file or is inline
-        persona_ref = config.get("persona", "")
-        persona = ""
+        removed = await self._clear_non_core_tools()
+        logger.info("Removed %s tools from previous persona", removed)
 
-        if persona_ref.endswith(".md"):
-            # It's a file reference (e.g., "personas/dave.md")
-            persona_path = PERSONAS_DIR.parent / persona_ref
-            if persona_path.exists():
-                persona = persona_path.read_text()
-        elif persona_ref:
-            # It's inline content
-            persona = persona_ref
-        else:
-            # Fall back to {persona_name}.md
-            persona_file = PERSONAS_DIR / f"{persona_name}.md"
-            if persona_file.exists():
-                persona = persona_file.read_text()
+        loaded_tools: list[str] = []
+        for module_name in config.get("tools", []):
+            if not is_valid_module(module_name):
+                logger.warning("Unknown module: %s", module_name)
+                continue
+            loaded_tools.extend(await self._load_tool_module(module_name))
 
-        # Append additional persona instructions if specified
-        persona_append = config.get("persona_append", "")
-        if persona_append:
-            persona = persona + "\n" + persona_append
+        self.current_persona = persona_name
+        await self._update_workspace_session(persona_name, len(loaded_tools), ctx)
+        await self._notify_persona_change(persona_name, len(loaded_tools), ctx)
 
         return {
             "success": True,
@@ -437,65 +379,37 @@ class PersonaLoader:
             "description": config.get("description", ""),
             "modules_loaded": list(self.loaded_modules),
             "tool_count": len(loaded_tools),
-            "persona_context": persona,
+            "persona_context": _load_persona_context(persona_name, config),
         }
 
     async def get_workspace_persona(self, ctx: "Context") -> str:
-        """Get the persona for the current workspace.
-
-        Args:
-            ctx: MCP Context for workspace identification
-
-        Returns:
-            Persona name for the current workspace
-        """
+        """Get the persona for the current workspace."""
         try:
-            # pylint: disable-next=cyclic-import,import-outside-toplevel
-            from .workspace_state import WorkspaceRegistry
-
-            workspace_state = await WorkspaceRegistry.get_for_ctx(ctx)
-            return workspace_state.persona
-        # Best-effort: log and continue.
-        # pylint: disable-next=broad-exception-caught
-        except Exception:
+            ws_mod = importlib.import_module("server.workspace_state")
+            workspace_state = await ws_mod.WorkspaceRegistry.get_for_ctx(ctx)
+            return str(workspace_state.persona)
+        except LOADER_ERRORS:
             if self.current_persona:
                 return self.current_persona
-            # Fall back to config default
             try:
-                # pylint: disable-next=import-outside-toplevel
-                from server.utils import load_config
-
-                cfg = load_config()
-                return cfg.get("agent", {}).get("default_persona", "researcher")
-            # Best-effort: log and continue.
-            # pylint: disable-next=broad-exception-caught
-            except Exception:
+                utils_mod = importlib.import_module("server.utils")
+                cfg = utils_mod.load_config()
+                return str(cfg.get("agent", {}).get("default_persona", "researcher"))
+            except LOADER_ERRORS:
                 return "researcher"
 
     async def set_workspace_persona(self, ctx: "Context", persona_name: str) -> None:
-        """Set the persona for the current workspace without loading tools.
-
-        Use this when you want to track persona per-workspace but not
-        reload tools (e.g., when tools are already loaded globally).
-
-        Args:
-            ctx: MCP Context for workspace identification
-            persona_name: Persona name to set
-        """
+        """Set the persona for the current workspace without loading tools."""
         try:
-            # pylint: disable-next=cyclic-import,import-outside-toplevel
-            from .workspace_state import WorkspaceRegistry
-
-            workspace_state = await WorkspaceRegistry.get_for_ctx(ctx)
+            ws_mod = importlib.import_module("server.workspace_state")
+            workspace_state = await ws_mod.WorkspaceRegistry.get_for_ctx(ctx)
             workspace_state.persona = persona_name
             workspace_state.clear_filter_cache()
             logger.debug("Set workspace persona to '%s'", persona_name)
-        # Best-effort: log and continue.
-        # pylint: disable-next=broad-exception-caught
-        except Exception as e:
-            logger.warning("Failed to set workspace persona: %s", e)
+        except LOADER_ERRORS as exc:
+            logger.warning("Failed to set workspace persona: %s", exc)
 
-    def get_status(self) -> dict:
+    def get_status(self) -> dict[str, Any]:
         """Get current persona loader status (global)."""
         return {
             "current_persona": self.current_persona,
@@ -504,20 +418,11 @@ class PersonaLoader:
             "tools": list(self._tool_to_module.keys()),
         }
 
-    async def get_workspace_status(self, ctx: "Context") -> dict:
-        """Get persona loader status for the current workspace.
-
-        Args:
-            ctx: MCP Context for workspace identification
-
-        Returns:
-            dict with workspace-specific persona status
-        """
+    async def get_workspace_status(self, ctx: "Context") -> dict[str, Any]:
+        """Get persona loader status for the current workspace."""
         try:
-            # pylint: disable-next=cyclic-import,import-outside-toplevel
-            from .workspace_state import WorkspaceRegistry
-
-            workspace_state = await WorkspaceRegistry.get_for_ctx(ctx)
+            ws_mod = importlib.import_module("server.workspace_state")
+            workspace_state = await ws_mod.WorkspaceRegistry.get_for_ctx(ctx)
             return {
                 "workspace_uri": workspace_state.workspace_uri,
                 "persona": workspace_state.persona,
@@ -527,26 +432,17 @@ class PersonaLoader:
                 "loaded_modules": list(self.loaded_modules),
                 "tool_count": len(self._tool_to_module),
             }
-        # Best-effort: log and continue.
-        # pylint: disable-next=broad-exception-caught
-        except Exception as e:
-            logger.warning("Failed to get workspace status: %s", e)
+        except LOADER_ERRORS as exc:
+            logger.warning("Failed to get workspace status: %s", exc)
             return self.get_status()
-
-
-# Global instance (set by server on startup)
-# pylint: disable-next=invalid-name
-_loader: PersonaLoader | None = None
 
 
 def get_loader() -> PersonaLoader | None:
     """Get the global persona loader instance."""
-    return _loader
+    return _STATE.loader
 
 
 def init_loader(server: "FastMCP") -> PersonaLoader:
     """Initialize the global persona loader."""
-    # pylint: disable-next=global-statement
-    global _loader
-    _loader = PersonaLoader(server)
-    return _loader
+    _STATE.loader = PersonaLoader(server)
+    return _STATE.loader
