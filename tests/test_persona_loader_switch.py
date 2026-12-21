@@ -482,3 +482,30 @@ class TestPersonaLoaderErrorsAndStatus:
         assert len(status["loaded_modules"]) == 2
         assert status["tool_count"] == 3
         assert sorted(status["tools"]) == ["tool_a", "tool_b", "tool_c"]
+
+    async def test_switch_persona_keeps_state_when_post_hooks_fail(self, tmp_path):
+        """Failures in workspace/toast hooks after tool load must not abort switch_persona."""
+        mock_server = MagicMock(spec=FastMCP)
+        mock_server.list_tools = AsyncMock(return_value=[])
+        loader = PersonaLoader(mock_server)
+        mock_ctx = MagicMock(spec=Context)
+        mock_ctx.session = MagicMock()
+        mock_ctx.session.send_tool_list_changed = AsyncMock(side_effect=RuntimeError("notify down"))
+
+        persona_yaml = tmp_path / "safe.yaml"
+        persona_yaml.write_text("description: Safe\ntools: []\npersona: inline context\n", encoding="utf-8")
+
+        with (
+            patch("server.persona_loader.PERSONAS_DIR", tmp_path),
+            patch("server.workspace_state.WorkspaceRegistry") as mock_ws,
+            patch(
+                "tool_modules.aa_workflow.src.notification_emitter.notify_persona_loaded",
+                side_effect=OSError("toast failed"),
+            ),
+        ):
+            mock_ws.get_for_ctx = AsyncMock(side_effect=RuntimeError("ws down"))
+            result = await loader.switch_persona("safe", mock_ctx)
+
+        assert result["success"] is True
+        assert loader.current_persona == "safe"
+        assert result["persona_context"] == "inline context"

@@ -17,15 +17,19 @@ Usage:
 """
 
 import asyncio
-import importlib
 import importlib.util
 import logging
 import traceback
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import yaml
+from mcp.shared.exceptions import MCPError
 
+from server import utils as server_utils
+from server import workspace_state
+from server.workspace_model import set_loader_getter
+from tool_modules.aa_workflow.src import notification_emitter
 from tool_modules.common.errors import COMMON_ERRORS
 
 from .protocols import is_tool_module, validate_tool_module
@@ -48,7 +52,18 @@ logger = logging.getLogger(__name__)
 PERSONAS_DIR = PROJECT_DIR / "personas"
 
 # Recoverable errors during dynamic module loading, tool toggling, and workspace/notification hooks.
-LOADER_ERRORS: tuple[type[Exception], ...] = (*COMMON_ERRORS, ImportError, yaml.YAMLError)
+LOADER_ERRORS: tuple[type[Exception], ...] = (*COMMON_ERRORS, ImportError, yaml.YAMLError, MCPError)
+
+
+@runtime_checkable
+class RemovableToolServer(Protocol):
+    """Server surface supporting listing and removing registered tools."""
+
+    async def list_tools(self) -> Any:
+        """Return currently registered tools."""
+
+    def remove_tool(self, name: str) -> Any:
+        """Remove a registered tool by name."""
 
 
 @dataclass
@@ -164,8 +179,7 @@ def _load_persona_context(persona_name: str, config: dict[str, Any]) -> str:
 def _emit_persona_failed(persona_name: str, reason: str) -> None:
     """Best-effort toast notification when persona loading fails."""
     try:
-        emitter = importlib.import_module("tool_modules.aa_workflow.src.notification_emitter")
-        emitter.notify_persona_failed(persona_name, reason)
+        notification_emitter.notify_persona_failed(persona_name, reason)
     except LOADER_ERRORS as exc:
         logger.debug("Suppressed error: %s", exc)
 
@@ -188,6 +202,14 @@ class PersonaLoader:
     def set_tool_module_map(self, tool_to_module: dict[str, str]) -> None:
         """Replace the tool-to-module mapping (used during server startup)."""
         self._tool_to_module = tool_to_module.copy()
+
+    def _remove_server_tool(self, tool_name: str) -> bool:
+        """Remove a single tool from the MCP server when supported."""
+        if not isinstance(self.server, RemovableToolServer):
+            logger.warning("Server %s does not support remove_tool(%s)", type(self.server).__name__, tool_name)
+            return False
+        self.server.remove_tool(tool_name)
+        return True
 
     def load_persona_config(self, persona_name: str) -> dict[str, Any] | None:
         """Load persona configuration from YAML file."""
@@ -252,8 +274,8 @@ class PersonaLoader:
 
             for tool_name in tools_to_remove:
                 try:
-                    cast(Any, self.server).remove_tool(tool_name)
-                    del self._tool_to_module[tool_name]
+                    if self._remove_server_tool(tool_name):
+                        del self._tool_to_module[tool_name]
                 except LOADER_ERRORS as exc:
                     logger.warning("Failed to remove tool %s: %s", tool_name, exc)
 
@@ -270,8 +292,8 @@ class PersonaLoader:
             tool_name = tool.name if hasattr(tool, "name") else str(tool)
             if tool_name not in CORE_TOOLS:
                 try:
-                    cast(Any, self.server).remove_tool(tool_name)
-                    removed += 1
+                    if self._remove_server_tool(tool_name):
+                        removed += 1
                 except LOADER_ERRORS as exc:
                     logger.warning("Failed to remove %s: %s", tool_name, exc)
 
@@ -289,10 +311,9 @@ class PersonaLoader:
     ) -> None:
         """Update active session and persist workspace persona state."""
         try:
-            ws_mod = importlib.import_module("server.workspace_state")
-            workspace_state = await ws_mod.WorkspaceRegistry.get_for_ctx(ctx)
+            ws_state = await workspace_state.WorkspaceRegistry.get_for_ctx(ctx)
 
-            session = workspace_state.get_active_session()
+            session = ws_state.get_active_session()
             if session:
                 old_persona = session.persona
                 session.persona = persona_name
@@ -305,7 +326,7 @@ class PersonaLoader:
                     loaded_count,
                 )
             else:
-                session = workspace_state.create_session(persona=persona_name)
+                session = ws_state.create_session(persona=persona_name)
                 session.static_tool_count = loaded_count
                 logger.info(
                     "Created session %s with persona '%s', tools: %s",
@@ -314,16 +335,16 @@ class PersonaLoader:
                     loaded_count,
                 )
 
-            workspace_state.clear_filter_cache()
-            ws_mod.update_persona_tool_count(persona_name, loaded_count)
+            ws_state.clear_filter_cache()
+            workspace_state.update_persona_tool_count(persona_name, loaded_count)
 
             logger.info(
                 "Set persona '%s' for workspace %s with %s tools",
                 persona_name,
-                workspace_state.workspace_uri,
+                ws_state.workspace_uri,
                 loaded_count,
             )
-            ws_mod.WorkspaceRegistry.save_to_disk()
+            workspace_state.WorkspaceRegistry.save_to_disk()
         except LOADER_ERRORS as exc:
             logger.warning("Failed to update workspace state: %s", exc)
             logger.warning(traceback.format_exc())
@@ -343,13 +364,17 @@ class PersonaLoader:
             logger.warning("Failed to send notification: %s", exc)
 
         try:
-            emitter = importlib.import_module("tool_modules.aa_workflow.src.notification_emitter")
-            emitter.notify_persona_loaded(persona_name, loaded_count)
+            notification_emitter.notify_persona_loaded(persona_name, loaded_count)
         except LOADER_ERRORS as exc:
             logger.debug("Failed to emit persona notification: %s", exc)
 
     async def switch_persona(self, persona_name: str, ctx: "Context") -> dict[str, Any]:
-        """Switch to a different persona, loading its tools."""
+        """Switch to a different persona, loading its tools.
+
+        Loads and validates configuration and persona context before modifying active
+        tools so a read/config failure cannot leave tools cleared. Post-switch workspace
+        and notification hooks run only after the persona switch is complete.
+        """
         config = self.load_persona_config(persona_name)
         if not config:
             _emit_persona_failed(persona_name, "Persona not found")
@@ -358,6 +383,8 @@ class PersonaLoader:
                 "error": f"Persona not found: {persona_name}",
                 "available": [file.stem for file in PERSONAS_DIR.glob("*.yaml")],
             }
+
+        persona_context = _load_persona_context(persona_name, config)
 
         removed = await self._clear_non_core_tools()
         logger.info("Removed %s tools from previous persona", removed)
@@ -370,6 +397,9 @@ class PersonaLoader:
             loaded_tools.extend(await self._load_tool_module(module_name))
 
         self.current_persona = persona_name
+
+        # Post-switch hooks run after tools and current_persona are updated so hook failures
+        # cannot leave PersonaLoader half-switched.
         await self._update_workspace_session(persona_name, len(loaded_tools), ctx)
         await self._notify_persona_change(persona_name, len(loaded_tools), ctx)
 
@@ -379,21 +409,19 @@ class PersonaLoader:
             "description": config.get("description", ""),
             "modules_loaded": list(self.loaded_modules),
             "tool_count": len(loaded_tools),
-            "persona_context": _load_persona_context(persona_name, config),
+            "persona_context": persona_context,
         }
 
     async def get_workspace_persona(self, ctx: "Context") -> str:
         """Get the persona for the current workspace."""
         try:
-            ws_mod = importlib.import_module("server.workspace_state")
-            workspace_state = await ws_mod.WorkspaceRegistry.get_for_ctx(ctx)
-            return str(workspace_state.persona)
+            ws_state = await workspace_state.WorkspaceRegistry.get_for_ctx(ctx)
+            return str(ws_state.persona)
         except LOADER_ERRORS:
             if self.current_persona:
                 return self.current_persona
             try:
-                utils_mod = importlib.import_module("server.utils")
-                cfg = utils_mod.load_config()
+                cfg = server_utils.load_config()
                 return str(cfg.get("agent", {}).get("default_persona", "researcher"))
             except LOADER_ERRORS:
                 return "researcher"
@@ -401,10 +429,9 @@ class PersonaLoader:
     async def set_workspace_persona(self, ctx: "Context", persona_name: str) -> None:
         """Set the persona for the current workspace without loading tools."""
         try:
-            ws_mod = importlib.import_module("server.workspace_state")
-            workspace_state = await ws_mod.WorkspaceRegistry.get_for_ctx(ctx)
-            workspace_state.persona = persona_name
-            workspace_state.clear_filter_cache()
+            ws_state = await workspace_state.WorkspaceRegistry.get_for_ctx(ctx)
+            ws_state.persona = persona_name
+            ws_state.clear_filter_cache()
             logger.debug("Set workspace persona to '%s'", persona_name)
         except LOADER_ERRORS as exc:
             logger.warning("Failed to set workspace persona: %s", exc)
@@ -421,13 +448,12 @@ class PersonaLoader:
     async def get_workspace_status(self, ctx: "Context") -> dict[str, Any]:
         """Get persona loader status for the current workspace."""
         try:
-            ws_mod = importlib.import_module("server.workspace_state")
-            workspace_state = await ws_mod.WorkspaceRegistry.get_for_ctx(ctx)
+            ws_state = await workspace_state.WorkspaceRegistry.get_for_ctx(ctx)
             return {
-                "workspace_uri": workspace_state.workspace_uri,
-                "persona": workspace_state.persona,
-                "project": workspace_state.project,
-                "active_tools": list(workspace_state.active_tools),
+                "workspace_uri": ws_state.workspace_uri,
+                "persona": ws_state.persona,
+                "project": ws_state.project,
+                "active_tools": list(ws_state.active_tools),
                 "global_persona": self.current_persona,
                 "loaded_modules": list(self.loaded_modules),
                 "tool_count": len(self._tool_to_module),
@@ -446,3 +472,11 @@ def init_loader(server: "FastMCP") -> PersonaLoader:
     """Initialize the global persona loader."""
     _STATE.loader = PersonaLoader(server)
     return _STATE.loader
+
+
+def _resolve_loader() -> PersonaLoader | None:
+    """Indirect lookup so workspace_model sees monkeypatched get_loader in tests."""
+    return get_loader()
+
+
+set_loader_getter(_resolve_loader)

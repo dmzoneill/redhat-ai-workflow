@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from server import cursor_chat_db, persona_loader, workspace_defaults, workspace_sync
+from server import cursor_chat_db, workspace_defaults, workspace_sync
 from server.chat_session import ChatSession
 from server.cursor_chat_db import CURSOR_DB_ERRORS
 from server.workspace_defaults import SESSION_STALE_HOURS, as_aware, now
@@ -29,6 +29,26 @@ class _PersistHook:
 _PERSIST = _PersistHook()
 
 
+def _no_loader() -> Any:
+    """Default PersonaLoader lookup before persona_loader registers its getter."""
+    return None
+
+
+@dataclass
+class _LoaderHook:
+    """How workspace_model resolves the global PersonaLoader without importing persona_loader."""
+
+    get_loader: Callable[[], Any] = _no_loader
+
+
+_LOADER_HOOK = _LoaderHook()
+
+
+def set_loader_getter(getter: Callable[[], Any]) -> None:
+    """Register the function that returns the active PersonaLoader."""
+    _LOADER_HOOK.get_loader = getter
+
+
 def set_persist_hook(save: Callable[[], Any]) -> None:
     """Register the function that persists all workspaces after a session change."""
     _PERSIST.save = save
@@ -42,7 +62,7 @@ def _generate_session_id() -> str:
 def loaded_tool_names() -> set[str]:
     """Get currently loaded tool names from PersonaLoader."""
     try:
-        loader = persona_loader.get_loader()
+        loader = _LOADER_HOOK.get_loader()
         if loader:
             status = loader.get_status()
             tools = set(status["tools"])
@@ -369,7 +389,7 @@ class WorkspaceState:
     def sync_session_names_from_cursor(self) -> int:
         """Deprecated: Use sync_with_cursor_db() instead."""
         result = self.sync_with_cursor_db()
-        return result["renamed"]
+        return int(result["renamed"])
 
     def _get_loaded_tools(self) -> set[str]:
         """Currently loaded tool names (kept for existing callers; see :func:`loaded_tool_names`)."""
