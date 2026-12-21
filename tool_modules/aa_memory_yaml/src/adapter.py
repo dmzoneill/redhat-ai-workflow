@@ -7,10 +7,11 @@ as a memory source for the abstraction layer.
 It wraps the existing memory tools functionality without duplicating code.
 """
 
+import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import yaml
 
@@ -22,11 +23,37 @@ from services.memory_abstraction.models import (
 )
 from services.memory_abstraction.registry import memory_adapter
 from tool_modules.common import PROJECT_ROOT
+from tool_modules.common.errors import COMMON_ERRORS
 
 logger = logging.getLogger(__name__)
 
 # Memory directory
 MEMORY_DIR = PROJECT_ROOT / "memory"
+
+# Recoverable failures when reading, parsing or writing YAML memory files.
+YAML_ADAPTER_ERRORS: tuple[type[Exception], ...] = (*COMMON_ERRORS, yaml.YAMLError)
+
+
+def _read_yaml_file(path: Path) -> Any:
+    """Read and parse a YAML file synchronously (called via asyncio.to_thread)."""
+    with open(path, encoding="utf-8") as handle:
+        return yaml.safe_load(handle)
+
+
+def _store_yaml_file(path: Path, value: Any) -> None:
+    """Write a YAML file synchronously, merging with existing dict data when present."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = value
+    if isinstance(value, dict):
+        existing: dict[str, Any] = {}
+        if path.exists():
+            with open(path, encoding="utf-8") as handle:
+                existing = yaml.safe_load(handle) or {}
+        existing.update(value)
+        payload = existing
+
+    with open(path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(payload, handle, default_flow_style=False)
 
 
 @memory_adapter(
@@ -65,7 +92,7 @@ class YamlMemoryAdapter:
     """
 
     # Memory sections and their search keywords
-    SECTIONS = {
+    SECTIONS: ClassVar[dict[str, dict[str, Any]]] = {
         "state/current_work": {
             "keywords": [
                 "working on",
@@ -102,14 +129,14 @@ class YamlMemoryAdapter:
     async def query(
         self,
         question: str,
-        filter: SourceFilter | None = None,
+        source_filter: SourceFilter | None = None,
     ) -> AdapterResult:
         """
         Query YAML memory for relevant information.
 
         Args:
             question: Natural language question
-            filter: Optional filter with key for specific file
+            source_filter: Optional filter with key for specific file
 
         Returns:
             AdapterResult with matching items
@@ -117,8 +144,8 @@ class YamlMemoryAdapter:
         items = []
 
         # If specific key requested, read that file
-        if filter and filter.key:
-            item = await self._read_key(filter.key, question)
+        if source_filter and source_filter.key:
+            item = await self._read_key(source_filter.key, question)
             if item:
                 items.append(item)
         else:
@@ -139,16 +166,16 @@ class YamlMemoryAdapter:
     async def search(
         self,
         query: str,
-        filter: SourceFilter | None = None,
+        source_filter: SourceFilter | None = None,
     ) -> AdapterResult:
         """Search is the same as query for YAML."""
-        return await self.query(query, filter)
+        return await self.query(query, source_filter)
 
     async def store(
         self,
         key: str,
         value: Any,
-        filter: SourceFilter | None = None,
+        source_filter: SourceFilter | None = None,
     ) -> AdapterResult:
         """
         Store data in YAML memory.
@@ -156,29 +183,15 @@ class YamlMemoryAdapter:
         Args:
             key: Memory key (e.g., "state/current_work")
             value: Data to store (dict or string)
-            filter: Optional filter (unused)
+            source_filter: Optional filter (unused)
 
         Returns:
             AdapterResult indicating success
         """
+        del source_filter
         try:
             path = self._resolve_path(key)
-            path.parent.mkdir(parents=True, exist_ok=True)
-
-            # If value is a dict, merge with existing
-            if isinstance(value, dict):
-                existing = {}
-                if path.exists():
-                    with open(path, encoding="utf-8") as f:
-                        existing = yaml.safe_load(f) or {}
-
-                # Merge (value overwrites existing)
-                existing.update(value)
-                value = existing
-
-            # Write YAML
-            with open(path, "w", encoding="utf-8") as f:
-                yaml.safe_dump(value, f, default_flow_style=False)
+            await asyncio.to_thread(_store_yaml_file, path, value)
 
             return AdapterResult(
                 source="yaml",
@@ -195,8 +208,8 @@ class YamlMemoryAdapter:
                 ],
             )
 
-        except Exception as e:
-            logger.error(f"Failed to store {key}: {e}")
+        except YAML_ADAPTER_ERRORS as e:
+            logger.error("Failed to store %s: %s", key, e)
             return AdapterResult(
                 source="yaml",
                 found=False,
@@ -225,7 +238,7 @@ class YamlMemoryAdapter:
                 },
             )
 
-        except Exception as e:
+        except YAML_ADAPTER_ERRORS as e:
             return HealthStatus(healthy=False, error=str(e))
 
     async def _read_key(self, key: str, question: str) -> MemoryItem | None:
@@ -236,8 +249,7 @@ class YamlMemoryAdapter:
             if not path.exists():
                 return None
 
-            with open(path, encoding="utf-8") as f:
-                data = yaml.safe_load(f)
+            data = await asyncio.to_thread(_read_yaml_file, path)
 
             if not data:
                 return None
@@ -259,13 +271,14 @@ class YamlMemoryAdapter:
                     "key": key,
                     "path": str(path),
                     "modified": datetime.fromtimestamp(
-                        path.stat().st_mtime
+                        path.stat().st_mtime,
+                        tz=timezone.utc,
                     ).isoformat(),
                 },
             )
 
-        except Exception as e:
-            logger.warning(f"Failed to read {key}: {e}")
+        except YAML_ADAPTER_ERRORS as e:
+            logger.warning("Failed to read %s: %s", key, e)
             return None
 
     def _resolve_path(self, key: str) -> Path:
@@ -311,13 +324,12 @@ class YamlMemoryAdapter:
         """Format data content for display."""
         if "current_work" in key:
             return self._format_current_work(data)
-        elif "patterns" in key:
+        if "patterns" in key:
             return self._format_patterns(data)
-        elif "environments" in key:
+        if "environments" in key:
             return self._format_environments(data)
-        else:
-            # Generic YAML dump
-            return yaml.safe_dump(data, default_flow_style=False)[:500]
+        # Generic YAML dump
+        return str(yaml.safe_dump(data, default_flow_style=False))[:500]
 
     def _format_current_work(self, data: dict) -> str:
         """Format current work data."""
@@ -331,9 +343,7 @@ class YamlMemoryAdapter:
                 key = issue.get("key", "unknown")
                 status = issue.get("status", "unknown")
                 branch = issue.get("branch", "")
-                lines.append(
-                    f"- {key}: {status}" + (f" (branch: {branch})" if branch else "")
-                )
+                lines.append(f"- {key}: {status}" + (f" (branch: {branch})" if branch else ""))
 
         # Current branch
         branch = data.get("current_branch")
@@ -379,10 +389,9 @@ class YamlMemoryAdapter:
             issues = data.get("active_issues", [])
             count = len(issues)
             return f"Current work: {count} active issue(s)"
-        elif "patterns" in key:
+        if "patterns" in key:
             patterns = data.get("error_patterns", []) or data.get("patterns", [])
             return f"Learned patterns: {len(patterns)} entries"
-        elif "environments" in key:
+        if "environments" in key:
             return f"Environment status: {', '.join(data.keys())}"
-        else:
-            return f"Memory: {key}"
+        return f"Memory: {key}"
