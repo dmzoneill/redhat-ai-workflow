@@ -628,9 +628,7 @@ class ToolExecutor:
         result = await self._run_command(["skopeo", "inspect", image_ref])
 
         if "manifest unknown" in result.lower() or "error" in result.lower():
-            return (
-                f"Image not found: {repository}:{tag}\n\n" "The image may not be built yet. Check Konflux build status."
-            )
+            return f"Image not found: {repository}:{tag}\n\nThe image may not be built yet. Check Konflux build status."
 
         digest_match = re.search(r'"Digest":\s*"sha256:([a-f0-9]{64})"', result)
         if digest_match:

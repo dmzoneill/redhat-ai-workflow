@@ -199,8 +199,7 @@ class ToolRegistry:
                         "url": {
                             "type": "string",
                             "description": (
-                                "Full GitLab URL "
-                                "(e.g., https://gitlab.cee.redhat.com/org/repo/-/merge_requests/1449)"
+                                "Full GitLab URL (e.g., https://gitlab.cee.redhat.com/org/repo/-/merge_requests/1449)"
                             ),
                         },
                     },
@@ -524,8 +523,7 @@ REQUIRED:
                         "repository": {
                             "type": "string",
                             "description": (
-                                "Repository path "
-                                "(e.g., 'aap-aa-tenant/aap-aa-main/automation-analytics-backend-main')"
+                                "Repository path (e.g., 'aap-aa-tenant/aap-aa-main/automation-analytics-backend-main')"
                             ),
                         },
                         "tag": {
