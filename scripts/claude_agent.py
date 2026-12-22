@@ -12,9 +12,11 @@ and calls MCP tools to execute actions.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,23 +24,28 @@ from typing import Any
 
 import yaml as skill_yaml
 
-from scripts.claude_agent_executor import (
-    HOOKS_AVAILABLE,
-    KNOWN_ISSUES_AVAILABLE,
-    RESOLVER_AVAILABLE,
-    SKILL_EXECUTOR_AVAILABLE,
-    SKILLS_DIR,
-    ToolExecutor,
-)
-from scripts.claude_agent_tools import (
-    ToolCall,
-    ToolDefinition,
-    ToolRegistry,
-    ToolResult,
-    get_available_skills_description,
-)
-
 PROJECT_ROOT = Path(__file__).parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+try:
+    from scripts.claude_agent_executor import (
+        HOOKS_AVAILABLE,
+        KNOWN_ISSUES_AVAILABLE,
+        RESOLVER_AVAILABLE,
+        SKILL_EXECUTOR_AVAILABLE,
+        SKILLS_DIR,
+        ToolExecutor,
+    )
+    from scripts.claude_agent_tools import (
+        ToolCall,
+        ToolDefinition,
+        ToolRegistry,
+        ToolResult,
+        get_available_skills_description,
+    )
+except ImportError:
+    raise
 logger = logging.getLogger(__name__)
 
 _AGENT_DEPS: dict[str, Any] = {}
@@ -130,7 +137,7 @@ class _ConversationStore:
 class _AgentSettings:
     """Runtime settings for ClaudeAgent."""
 
-    max_tokens: int
+    max_output_len: int
     system_prompt: str
     use_vertex: bool
     model: str
@@ -264,7 +271,7 @@ class ClaudeAgent:
         client, resolved_model, use_vertex = _create_anthropic_client(model, vertex_model)
         self.client: Any = client
         self.settings = _AgentSettings(
-            max_tokens=max_tokens,
+            max_output_len=max_tokens,
             system_prompt=system_prompt or self._default_system_prompt(),
             use_vertex=use_vertex,
             model=resolved_model,
@@ -283,7 +290,7 @@ class ClaudeAgent:
     @property
     def max_tokens(self) -> int:
         """Return configured max_tokens limit."""
-        return self.settings.max_tokens
+        return self.settings.max_output_len
 
     @property
     def system_prompt(self) -> str:
@@ -563,14 +570,27 @@ __all__ = [
 ]
 
 
+def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments for direct smoke-test execution."""
+    parser = argparse.ArgumentParser(description="Claude Agent CLI smoke test.")
+    parser.add_argument(
+        "message",
+        nargs="?",
+        default="What's the status of AAP-12345?",
+        help="Prompt message to send to ClaudeAgent.",
+    )
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
 
-    async def _run_smoke_test() -> None:
+    async def _run_smoke_test(prompt_message: str) -> None:
         agent = ClaudeAgent()
         response = await agent.process_message(
-            "What's the status of AAP-12345?",
+            prompt_message,
             context={"user_name": "testuser", "channel_name": "test"},
         )
         print(response)
 
-    asyncio.run(_run_smoke_test())
+    _cli_args = _parse_cli_args()
+    asyncio.run(_run_smoke_test(_cli_args.message))

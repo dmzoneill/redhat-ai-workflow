@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Callable
 from datetime import datetime
@@ -257,13 +258,30 @@ class ToolExecutor:
             f"📚 **After fixing:** `learn_tool_fix('{tool_name}', '<pattern>', '<cause>', '<fix>')`"
         )
 
+    @staticmethod
+    def _run_command_sync(
+        cmd: list[str],
+        cwd: str,
+        run_env: dict[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        """Run a command synchronously with a 60s timeout (invoked via asyncio.to_thread)."""
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=cwd,
+            env=run_env,
+            check=False,
+        )
+
     async def _run_command(
         self,
         cmd: list[str],
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> str:
-        """Run a shell command asynchronously and return combined output."""
+        """Run a shell command asynchronously via a worker thread and return combined output."""
         if not cmd:
             return "Unable to execute that command right now."
         try:
@@ -276,24 +294,19 @@ class ToolExecutor:
                 run_env.pop(var, None)
             run_env["PIPENV_IGNORE_VIRTUALENVS"] = "1"
 
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=cwd or str(self.project_root),
-                env=run_env,
-            )
             try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=60)
-            except TimeoutError:
-                proc.kill()
-                await proc.wait()
+                result = await asyncio.to_thread(
+                    self._run_command_sync,
+                    cmd,
+                    cwd or str(self.project_root),
+                    run_env,
+                )
+            except subprocess.TimeoutExpired:
                 return "The command timed out. Please try a simpler request."
 
-            output = stdout_bytes.decode("utf-8", errors="replace")
-            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-            if proc.returncode != 0 and stderr_text:
-                output += f"\nError: {stderr_text}"
+            output = result.stdout
+            if result.returncode != 0 and result.stderr:
+                output += f"\nError: {result.stderr}"
             return output.strip() or "(no output)"
         except (OSError, ValueError, RuntimeError):
             logger.exception("Command execution failed")
