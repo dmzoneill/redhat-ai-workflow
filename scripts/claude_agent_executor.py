@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import re
-import subprocess
 import sys
 from collections.abc import Callable
 from datetime import datetime
@@ -259,21 +258,34 @@ class ToolExecutor:
         )
 
     @staticmethod
-    def _run_command_sync(
-        cmd: list[str],
+    async def _spawn_allowed_command(
+        executable: str,
+        args: list[str],
         cwd: str,
         run_env: dict[str, str],
-    ) -> subprocess.CompletedProcess[str]:
-        """Run a command synchronously with a 60s timeout (invoked via asyncio.to_thread)."""
-        return subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            cwd=cwd,
-            env=run_env,
-            check=False,
-        )
+    ) -> asyncio.subprocess.Process:
+        """Spawn an allow-listed CLI binary asynchronously using static executable names."""
+        binary = Path(executable).name
+        pipe = asyncio.subprocess.PIPE
+        if binary == "git":
+            return await asyncio.create_subprocess_exec("git", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env)
+        if binary == "glab":
+            return await asyncio.create_subprocess_exec("glab", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env)
+        if binary == "kubectl":
+            return await asyncio.create_subprocess_exec(
+                "kubectl", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env
+            )
+        if binary == "bonfire":
+            return await asyncio.create_subprocess_exec(
+                "bonfire", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env
+            )
+        if binary == "skopeo":
+            return await asyncio.create_subprocess_exec("skopeo", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env)
+        if binary == "rh-issue":
+            return await asyncio.create_subprocess_exec(
+                "rh-issue", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env
+            )
+        raise ValueError(f"Unsupported command executable: {binary}")
 
     async def _run_command(
         self,
@@ -281,7 +293,7 @@ class ToolExecutor:
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> str:
-        """Run a shell command asynchronously via a worker thread and return combined output."""
+        """Run an allow-listed CLI command asynchronously and return combined output."""
         if not cmd:
             return "Unable to execute that command right now."
         try:
@@ -294,19 +306,23 @@ class ToolExecutor:
                 run_env.pop(var, None)
             run_env["PIPENV_IGNORE_VIRTUALENVS"] = "1"
 
+            proc = await self._spawn_allowed_command(
+                cmd[0],
+                cmd[1:],
+                cwd or str(self.project_root),
+                run_env,
+            )
             try:
-                result = await asyncio.to_thread(
-                    self._run_command_sync,
-                    cmd,
-                    cwd or str(self.project_root),
-                    run_env,
-                )
-            except subprocess.TimeoutExpired:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=60)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
                 return "The command timed out. Please try a simpler request."
 
-            output = result.stdout
-            if result.returncode != 0 and result.stderr:
-                output += f"\nError: {result.stderr}"
+            output = stdout_bytes.decode("utf-8", errors="replace")
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+            if proc.returncode != 0 and stderr_text:
+                output += f"\nError: {stderr_text}"
             return output.strip() or "(no output)"
         except (OSError, ValueError, RuntimeError):
             logger.exception("Command execution failed")
