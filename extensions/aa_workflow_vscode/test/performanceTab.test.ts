@@ -1,8 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   dbusCalls,
@@ -13,52 +9,12 @@ import {
   warningMessages,
 } from "./performanceTabMocks.ts";
 
-interface PerformanceTabInstance {
+export interface PerformanceTabInstance {
   handleMessage(message: unknown): Promise<boolean>;
   getContent(): string;
 }
 
-interface PerformanceTabModule {
-  PerformanceTab: new () => PerformanceTabInstance;
-}
-
-const testDir = path.dirname(fileURLToPath(import.meta.url));
-const sourcePath = path.resolve(testDir, "../src/tabs/PerformanceTab.ts");
-const mocksUrl = pathToFileURL(
-  path.resolve(testDir, "./performanceTabMocks.ts"),
-).href;
-
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-tab-test-"));
-
-async function loadPerformanceTab(): Promise<PerformanceTabModule> {
-  fs.writeFileSync(
-    path.join(tempDir, "vscode.ts"),
-    `import { mockVscode } from ${JSON.stringify(mocksUrl)};
-export const Uri = mockVscode.Uri;
-export const env = mockVscode.env;
-export const window = mockVscode.window;
-export default mockVscode;
-`,
-  );
-  fs.writeFileSync(
-    path.join(tempDir, "BaseTab.ts"),
-    `export {
-  MockBaseTab as BaseTab,
-  mockDbus as dbus,
-  mockCreateLogger as createLogger,
-} from ${JSON.stringify(mocksUrl)};
-`,
-  );
-  const rewrittenSource = fs
-    .readFileSync(sourcePath, "utf8")
-    .replace('from "vscode";', 'from "./vscode.ts";')
-    .replace('from "./BaseTab";', 'from "./BaseTab.ts";');
-  const tempPerfPath = path.join(tempDir, "PerformanceTab.ts");
-  fs.writeFileSync(tempPerfPath, rewrittenSource);
-  return (await import(
-    pathToFileURL(tempPerfPath).href
-  )) as PerformanceTabModule;
-}
+export type PerformanceTabConstructor = new () => PerformanceTabInstance;
 
 async function check(
   name: string,
@@ -92,9 +48,9 @@ function makeScoringConfig(): Record<string, unknown> {
   };
 }
 
-try {
-  const { PerformanceTab } = await loadPerformanceTab();
-
+export async function runPerformanceTabTests(
+  PerformanceTab: PerformanceTabConstructor,
+): Promise<void> {
   await check("ignores non-object and unknown messages safely", async () => {
     const tab = new PerformanceTab();
     assert.equal(await tab.handleMessage(null), false);
@@ -341,6 +297,4 @@ try {
       assert.ok(openedUrls.includes("file:///tmp/perf.pdf"));
     },
   );
-} finally {
-  fs.rmSync(tempDir, { recursive: true, force: true });
 }
