@@ -85,7 +85,11 @@ export function getYdotoolSocketPath(
     return env.YDOTOOL_SOCKET;
   }
   if (env.XDG_RUNTIME_DIR) {
-    const runtimeSocket = `${env.XDG_RUNTIME_DIR.replace(/\/+$/, "")}/.ydotool_socket`;
+    let runtimeDir = env.XDG_RUNTIME_DIR;
+    while (runtimeDir.endsWith("/")) {
+      runtimeDir = runtimeDir.slice(0, -1);
+    }
+    const runtimeSocket = `${runtimeDir}/.ydotool_socket`;
     if (existsFn(runtimeSocket)) {
       return runtimeSocket;
     }
