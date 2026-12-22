@@ -79,13 +79,18 @@ const SQLITE3_CANDIDATES = [
 
 export function getYdotoolSocketPath(
   env: NodeJS.ProcessEnv = process.env,
-  homeDir: string = os.homedir(),
+  existsFn: (filePath: string) => boolean = fs.existsSync,
 ): string {
   if (env.YDOTOOL_SOCKET) {
     return env.YDOTOOL_SOCKET;
   }
-  const baseDir = (env.XDG_RUNTIME_DIR || homeDir).replace(/\/+$/, "");
-  return `${baseDir}/.ydotool_socket`;
+  if (env.XDG_RUNTIME_DIR) {
+    const runtimeSocket = `${env.XDG_RUNTIME_DIR.replace(/\/+$/, "")}/.ydotool_socket`;
+    if (existsFn(runtimeSocket)) {
+      return runtimeSocket;
+    }
+  }
+  return "/tmp/.ydotool_socket";
 }
 
 export function resolveSqlite3Path(
