@@ -11,6 +11,7 @@ from tool_modules.aa_workflow.src import notification_engine as notif_mod
 from tool_modules.aa_workflow.src.notification_engine import (
     NOTIFICATION_ERRORS,
     DesktopNotificationBackend,
+    JobNotification,
     MemoryNotificationBackend,
     NotificationBackend,
     NotificationEngine,
@@ -359,11 +360,13 @@ class TestNotificationEngine:
         engine.backends["memory"] = MemoryNotificationBackend(memory_dir=tmp_path)
 
         results = await engine.notify(
-            job_name="test_job",
-            skill="deploy",
-            success=True,
-            output="Deployed OK\nVersion 1.2",
-            channels=["memory"],
+            JobNotification(
+                job_name="test_job",
+                skill="deploy",
+                success=True,
+                output="Deployed OK\nVersion 1.2",
+                channels=["memory"],
+            )
         )
         assert results["memory"] is True
 
@@ -374,11 +377,13 @@ class TestNotificationEngine:
         engine.backends["memory"] = MemoryNotificationBackend(memory_dir=tmp_path)
 
         results = await engine.notify(
-            job_name="test_job",
-            skill="deploy",
-            success=False,
-            error="Connection timeout",
-            channels=["memory"],
+            JobNotification(
+                job_name="test_job",
+                skill="deploy",
+                success=False,
+                error="Connection timeout",
+                channels=["memory"],
+            )
         )
         assert results["memory"] is True
 
@@ -389,7 +394,7 @@ class TestNotificationEngine:
         engine.backends["memory"] = MemoryNotificationBackend(memory_dir=tmp_path)
 
         # No channels specified -> defaults to ["memory"]
-        results = await engine.notify(job_name="test", skill="test", success=True)
+        results = await engine.notify(JobNotification(job_name="test", skill="test", success=True))
         assert results["memory"] is True
 
     @pytest.mark.asyncio
@@ -397,10 +402,12 @@ class TestNotificationEngine:
         """Notify unknown channel."""
         engine = NotificationEngine()
         results = await engine.notify(
-            job_name="test",
-            skill="test",
-            success=True,
-            channels=["nonexistent"],
+            JobNotification(
+                job_name="test",
+                skill="test",
+                success=True,
+                channels=["nonexistent"],
+            )
         )
         assert results["nonexistent"] is False
 
@@ -413,10 +420,12 @@ class TestNotificationEngine:
         engine.backends["bad"] = bad_backend
 
         results = await engine.notify(
-            job_name="test",
-            skill="test",
-            success=True,
-            channels=["bad"],
+            JobNotification(
+                job_name="test",
+                skill="test",
+                success=True,
+                channels=["bad"],
+            )
         )
         assert results["bad"] is False
 
@@ -430,10 +439,12 @@ class TestNotificationEngine:
         engine.backends["desktop"] = mock_desktop
 
         results = await engine.notify(
-            job_name="test",
-            skill="test",
-            success=True,
-            channels=["memory", "desktop"],
+            JobNotification(
+                job_name="test",
+                skill="test",
+                success=True,
+                channels=["memory", "desktop"],
+            )
         )
         assert results["memory"] is True
         assert results["desktop"] is True
@@ -518,10 +529,12 @@ class TestGlobalFunctions:
         engine.backends["memory"] = MemoryNotificationBackend(memory_dir=tmp_path)
 
         await send_notification(
-            job_name="test",
-            skill="deploy",
-            success=True,
-            channels=["memory"],
+            JobNotification(
+                job_name="test",
+                skill="deploy",
+                success=True,
+                channels=["memory"],
+            )
         )
         # Verify notification was logged
         mem = engine.backends["memory"]
@@ -532,7 +545,7 @@ class TestGlobalFunctions:
         """Sending without an initialized engine is a no-op."""
         reset_notification_engine()
         assert get_notification_engine() is None
-        await send_notification(job_name="test", skill="test", success=True)
+        await send_notification(JobNotification(job_name="test", skill="test", success=True))
 
     @pytest.mark.asyncio
     async def test_memory_send_uses_to_thread_and_utc_timestamp(self, tmp_path):

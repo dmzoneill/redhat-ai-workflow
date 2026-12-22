@@ -12,7 +12,7 @@ import platform
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict, Unpack
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -31,12 +31,16 @@ MEMORY_DIR = PROJECT_DIR / "memory"
 NOTIFICATION_ERRORS: tuple[type[Exception], ...] = (*COMMON_ERRORS, yaml.YAMLError)
 
 
-class NotifyOptions(TypedDict, total=False):
-    """Optional fields for job-completion notifications."""
+@dataclass(frozen=True)
+class JobNotification:
+    """Typed payload for a scheduled-job completion notification."""
 
-    output: str | None
-    error: str | None
-    channels: list[str] | None
+    job_name: str
+    skill: str
+    success: bool
+    output: str | None = None
+    error: str | None = None
+    channels: list[str] | None = None
 
 
 def _read_memory_notifications(notifications_file: Path) -> list[dict[str, Any]]:
@@ -292,27 +296,15 @@ class NotificationEngine:
             "memory": MemoryNotificationBackend(),
         }
 
-    async def notify(
-        self,
-        job_name: str,
-        skill: str,
-        success: bool,
-        **options: Unpack[NotifyOptions],
-    ) -> dict[str, bool]:
+    async def notify(self, notification: JobNotification) -> dict[str, bool]:
         """Send notifications for a job completion.
 
         Args:
-            job_name: Name of the completed job
-            skill: Skill that was executed
-            success: Whether the job succeeded
-            **options: Optional keyword arguments:
-                output: Job output (for success)
-                error: Error message (for failure)
-                channels: List of notification channels to use
+            notification: Typed job-completion notification payload.
         """
-        channels = options.get("channels") or ["memory"]  # Always log to memory by default
-        title = f"Scheduled Job: {job_name}"
-        message = _format_job_message(skill, success, options.get("output"), options.get("error"))
+        channels = notification.channels or ["memory"]  # Always log to memory by default
+        title = f"Scheduled Job: {notification.job_name}"
+        message = _format_job_message(notification.skill, notification.success, notification.output, notification.error)
 
         # Send to each channel
         results: dict[str, bool] = {}
@@ -323,9 +315,9 @@ class NotificationEngine:
                     result = await backend.send(
                         title=title,
                         message=message,
-                        success=success,
-                        job_name=job_name,
-                        skill=skill,
+                        success=notification.success,
+                        job_name=notification.job_name,
+                        skill=notification.skill,
                     )
                     results[channel] = result
                 except NOTIFICATION_ERRORS as e:
@@ -428,17 +420,7 @@ def reset_notification_engine() -> None:
     _REGISTRY.engine = None
 
 
-async def send_notification(
-    job_name: str,
-    skill: str,
-    success: bool,
-    **options: Unpack[NotifyOptions],
-) -> None:
+async def send_notification(notification: JobNotification) -> None:
     """Convenience function to send notifications via global engine."""
     if _REGISTRY.engine:
-        await _REGISTRY.engine.notify(
-            job_name=job_name,
-            skill=skill,
-            success=success,
-            **options,
-        )
+        await _REGISTRY.engine.notify(notification)
