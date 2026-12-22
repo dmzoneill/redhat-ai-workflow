@@ -35,10 +35,14 @@ export function resolvePython3Path(
 ): string {
   const venvCandidates: string[] = [];
   if (env.VIRTUAL_ENV && path.isAbsolute(env.VIRTUAL_ENV)) {
-    venvCandidates.push(path.join(env.VIRTUAL_ENV, "bin", "python3"));
+    venvCandidates.push(
+      `${path.normalize(env.VIRTUAL_ENV)}${path.sep}bin${path.sep}python3`,
+    );
   }
   if (projectRoot && path.isAbsolute(projectRoot)) {
-    venvCandidates.push(path.join(projectRoot, ".venv", "bin", "python3"));
+    venvCandidates.push(
+      `${path.normalize(projectRoot)}${path.sep}.venv${path.sep}bin${path.sep}python3`,
+    );
   }
   for (const candidate of [...venvCandidates, ...PYTHON3_CANDIDATES]) {
     if (existsFn(candidate)) {
