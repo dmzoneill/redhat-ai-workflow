@@ -1,5 +1,4 @@
-"""
-Intel Zero-Copy Streaming Pipeline
+"""Intel Zero-Copy Streaming Pipeline.
 
 Provides efficient video streaming using Intel iGPU hardware:
 - OpenCL rendering (Xe cores)
@@ -7,24 +6,32 @@ Provides efficient video streaming using Intel iGPU hardware:
 - WebRTC streaming to browsers/VSCode
 
 Architecture:
-    OpenCL Render → VA Surface (zero-copy) → VAAPI H.264 → WebRTC/RTP
-
-Power consumption: ~6-8W total (vs ~35W with CPU encoding)
-Latency: <50ms end-to-end
+    OpenCL Render -> VA Surface (zero-copy) -> VAAPI H.264 -> WebRTC/RTP
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
 import logging
 import threading
-from dataclasses import dataclass
-from typing import Callable, Dict, Optional
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
+from .intel_streaming_config import (
+    StreamConfig,
+    build_pipeline_string,
+    get_encoder_element,
+    get_rtp_payloader,
+)
+from .intel_streaming_mjpeg import MJPEGStreamServer
+
 logger = logging.getLogger(__name__)
 
-# GStreamer imports
+_GST_MODULES: dict[str, Any] = {}
 try:
     import gi
 
@@ -35,340 +42,162 @@ try:
     from gi.repository import GLib, Gst, GstApp, GstSdp, GstWebRTC
 
     Gst.init(None)
+    _GST_MODULES.update(
+        {
+            "GLib": GLib,
+            "Gst": Gst,
+            "GstApp": GstApp,
+            "GstSdp": GstSdp,
+            "GstWebRTC": GstWebRTC,
+        }
+    )
     _GST_AVAILABLE = True
-except (ImportError, ValueError) as e:
-    logger.warning(f"GStreamer not available: {e}")
+except (ImportError, ValueError) as exc:
+    logger.warning("GStreamer not available: %s", exc)
     _GST_AVAILABLE = False
 
-# WebSocket for signaling
+_WS_DEPS: dict[str, Any] = {}
 try:
-    from websockets.server import serve as ws_serve
+    from websockets import serve as _imported_ws_serve
 
+    _WS_DEPS["serve"] = _imported_ws_serve
     _WS_AVAILABLE = True
 except ImportError:
     logger.warning("websockets not available, WebRTC signaling disabled")
     _WS_AVAILABLE = False
 
-try:
-    from aiohttp import web
 
-    _AIOHTTP_AVAILABLE = True
-except ImportError:
-    logger.warning("aiohttp not available, MJPEG server disabled")
-    _AIOHTTP_AVAILABLE = False
-    web = None
+@dataclass
+class _RuntimeState:
+    """Mutable runtime counters and GLib loop handles for IntelStreamingPipeline."""
+
+    running: bool = False
+    frame_count: int = 0
+    start_time: int = 0
+    loop: Any = None
+    loop_thread: threading.Thread | None = None
+    on_stats: Callable[..., Any] | None = None
 
 
 @dataclass
-class StreamConfig:
-    """Configuration for the streaming pipeline."""
+class _SignalingState:
+    """Mutable WebRTC signaling state for IntelStreamingPipeline."""
 
-    width: int = 1920
-    height: int = 1080
-    framerate: int = 30
-    bitrate: int = 4000  # kbps
-
-    # Encoder selection: 'va' (VA-API), 'qsv' (Quick Sync), 'auto'
-    encoder: str = "va"
-
-    # Codec: 'h264', 'h265', 'av1'
-    codec: str = "h264"
-
-    # WebRTC signaling port
-    signaling_port: int = 8765
-
-    # RTP output (alternative to WebRTC)
-    rtp_host: str = "127.0.0.1"
-    rtp_port: int = 5000
-
-    # Enable v4l2 output alongside streaming (for Google Meet)
-    v4l2_device: Optional[str] = None
-
-    # Flip output horizontally (for Google Meet mirror compensation)
-    flip: bool = False
-
-    # Input format: 'bgra' (default) or 'yuyv' (more efficient for video_generator)
-    input_format: str = "bgra"
+    peers: dict[str, Any] = field(default_factory=dict)
+    server: Any = None
+    task: asyncio.Task[None] | None = None
+    local_sdp: str | None = None
+    ice_candidates: list[dict[str, Any]] = field(default_factory=list)
 
 
 class IntelStreamingPipeline:
-    """
-    Zero-copy streaming pipeline using Intel iGPU.
+    """Zero-copy streaming pipeline using Intel iGPU.
 
     Supports multiple output modes:
     - WebRTC (for browser/VSCode preview)
     - RTP (for network streaming)
     - v4l2 (for Google Meet, optional)
-
-    All encoding happens on the Intel GPU using VA-API or Quick Sync.
     """
 
-    def __init__(self, config: StreamConfig):
+    def __init__(self, config: StreamConfig) -> None:
         if not _GST_AVAILABLE:
-            raise RuntimeError(
-                "GStreamer not available. Install: dnf install gstreamer1-plugins-bad-free"
-            )
+            raise RuntimeError("GStreamer not available. Install: dnf install gstreamer1-plugins-bad-free")
 
         self.config = config
-        self.pipeline: Optional[Gst.Pipeline] = None
-        self.appsrc: Optional[GstApp.AppSrc] = None
-        self.webrtcbin: Optional[Gst.Element] = None
-
-        self._running = False
-        self._frame_count = 0
-        self._start_time = 0
-
-        # WebRTC peer connections
-        self._peers: Dict[str, Gst.Element] = {}
-        self._signaling_server = None
-        self._signaling_task = None
-
-        # Main loop for GStreamer
-        self._loop: Optional[GLib.MainLoop] = None
-        self._loop_thread: Optional[threading.Thread] = None
-
-        # Callbacks
-        self._on_stats: Optional[Callable] = None
+        self.pipeline: Any = None
+        self.appsrc: Any = None
+        self.webrtcbin: Any = None
+        self._runtime = _RuntimeState()
+        self._signaling = _SignalingState()
 
     def _get_encoder_element(self) -> str:
         """Get the appropriate encoder element based on config."""
-        encoder = self.config.encoder
-        codec = self.config.codec
-
-        # Map codec + encoder to GStreamer element
-        encoders = {
-            ("h264", "va"): "vah264enc",
-            ("h264", "qsv"): "qsvh264enc",
-            ("h265", "va"): "vah265enc",
-            ("h265", "qsv"): "qsvh265enc",
-            ("av1", "va"): "vaav1enc",
-            ("av1", "qsv"): "qsvav1enc",
-        }
-
-        element = encoders.get((codec, encoder))
-        if not element:
-            logger.warning(
-                f"Unknown encoder combo {codec}/{encoder}, falling back to vah264enc"
-            )
-            element = "vah264enc"
-
-        return element
+        return get_encoder_element(self.config)
 
     def _get_rtp_payloader(self) -> str:
         """Get the RTP payloader for the codec."""
-        payloaders = {
-            "h264": "rtph264pay",
-            "h265": "rtph265pay",
-            "av1": "rtpav1pay",
-        }
-        return payloaders.get(self.config.codec, "rtph264pay")
+        return get_rtp_payloader(self.config)
 
     def _build_pipeline(self, mode: str = "webrtc") -> str:
-        """
-        Build GStreamer pipeline string.
+        """Build GStreamer pipeline string for 'webrtc', 'rtp', or 'both'."""
+        return build_pipeline_string(self.config, mode)
 
-        Args:
-            mode: 'webrtc', 'rtp', or 'both'
-        """
-        w, h = self.config.width, self.config.height
-        fps = self.config.framerate
-        bitrate = self.config.bitrate
+    def _configure_appsrc(self) -> None:
+        """Locate and configure appsrc when not reading from v4l2."""
+        gst = _GST_MODULES["Gst"]
+        self.appsrc = self.pipeline.get_by_name("src")
+        if self.appsrc:
+            self.appsrc.set_property("format", gst.Format.TIME)
+            self.appsrc.set_property("is-live", True)
+            self.appsrc.set_property("block", False)
+            frame_size = self.config.width * self.config.height * 2
+            self.appsrc.set_property("max-bytes", frame_size * 3)
+            self.appsrc.set_property("max-buffers", 3)
+            self.appsrc.set_property("leaky-type", 2)
+        elif not self.config.v4l2_device:
+            raise RuntimeError("Failed to get appsrc element")
 
-        encoder = self._get_encoder_element()
-        payloader = self._get_rtp_payloader()
-
-        # Check if we're reading from v4l2 device or using appsrc
-        if self.config.v4l2_device:
-            # Read from v4l2 device (video generator writes to it)
-            # This is for preview - we read what's being written to the device
-            pipeline_parts = [
-                f"v4l2src device={self.config.v4l2_device} ! "
-                f"video/x-raw,format=YUY2,width={w},height={h},framerate={fps}/1 ! "
-                "videoconvert"
-            ]
-        elif self.config.input_format == "yuyv":
-            # Input: appsrc with YUYV frames (efficient - matches video_generator output)
-            # VA-API handles YUY2→NV12 conversion in hardware
-            pipeline_parts = [
-                "appsrc name=src format=time is-live=true do-timestamp=true "
-                f'caps="video/x-raw,format=YUY2,width={w},height={h},framerate={fps}/1"',
-            ]
-        else:
-            # Input: appsrc with raw BGRA frames from OpenCL
-            pipeline_parts = [
-                "appsrc name=src format=time is-live=true do-timestamp=true "
-                f'caps="video/x-raw,format=BGRA,width={w},height={h},framerate={fps}/1"',
-            ]
-
-        # Optional flip for Google Meet
-        if self.config.flip:
-            pipeline_parts.append("videoflip method=horizontal-flip")
-
-        # Color conversion to NV12 (required by most HW encoders)
-        # Use VA postproc if available for zero-copy conversion
-        if self.config.encoder == "va":
-            pipeline_parts.append(
-                "vapostproc ! video/x-raw(memory:VAMemory),format=NV12"
-            )
-        else:
-            pipeline_parts.append("videoconvert ! video/x-raw,format=NV12")
-
-        # Hardware encoder
-        if encoder.startswith("va"):
-            # VA-API encoder settings
-            pipeline_parts.append(
-                f"{encoder} rate-control=cbr bitrate={bitrate} "
-                f"target-percentage=95 cpb-size={bitrate * 2}"
-            )
-        else:
-            # QSV encoder settings
-            pipeline_parts.append(
-                f"{encoder} bitrate={bitrate} rate-control=cbr " "low-latency=true"
-            )
-
-        # Add profile constraint for WebRTC compatibility
-        if self.config.codec == "h264":
-            pipeline_parts.append("video/x-h264,profile=constrained-baseline")
-
-        # Tee for multiple outputs (only if we have multiple outputs)
-        needs_tee = mode in ("webrtc", "both") and mode in ("rtp", "both")
-        if needs_tee:
-            pipeline_parts.append("tee name=t")
-
-        # WebRTC output
-        if mode in ("webrtc", "both"):
-            if needs_tee:
-                pipeline_parts.append(
-                    f"t. ! queue ! {payloader} config-interval=1 pt=96 ! "
-                    "webrtcbin name=webrtc bundle-policy=max-bundle"
-                )
-            else:
-                pipeline_parts.append(
-                    f"{payloader} config-interval=1 pt=96 ! "
-                    "webrtcbin name=webrtc bundle-policy=max-bundle"
-                )
-
-        # RTP output (for testing/debugging)
-        if mode in ("rtp", "both"):
-            if needs_tee:
-                pipeline_parts.append(
-                    f"t. ! queue ! {payloader} config-interval=1 pt=96 ! "
-                    f"udpsink host={self.config.rtp_host} port={self.config.rtp_port}"
-                )
-            else:
-                pipeline_parts.append(
-                    f"{payloader} config-interval=1 pt=96 ! "
-                    f"udpsink host={self.config.rtp_host} port={self.config.rtp_port}"
-                )
-
-        # Build pipeline string
-        # Main pipeline parts are joined with ' ! '
-        # Branch parts (t. ! ...) are joined with spaces
-        main_parts = []
-        branch_parts = []
-        for part in pipeline_parts:
-            if part.startswith("t."):
-                branch_parts.append(part)
-            else:
-                main_parts.append(part)
-
-        pipeline = " ! ".join(main_parts)
-        if branch_parts:
-            pipeline += " " + " ".join(branch_parts)
-
-        return pipeline
-
-    def start(self, mode: str = "webrtc"):
-        """
-        Start the streaming pipeline.
-
-        Args:
-            mode: 'webrtc', 'rtp', or 'both'
-        """
-        if self._running:
+    def start(self, mode: str = "webrtc") -> None:
+        """Start the streaming pipeline ('webrtc', 'rtp', or 'both')."""
+        if self._runtime.running:
             logger.warning("Pipeline already running")
             return
 
+        gst = _GST_MODULES["Gst"]
+        glib = _GST_MODULES["GLib"]
         pipeline_str = self._build_pipeline(mode)
-        logger.info(f"Starting pipeline: {pipeline_str}")
+        logger.info("Starting pipeline: %s", pipeline_str)
 
         try:
-            self.pipeline = Gst.parse_launch(pipeline_str)
-        except GLib.Error as e:
-            logger.error(f"Failed to create pipeline: {e}")
-            raise RuntimeError(f"Pipeline creation failed: {e}") from e
+            self.pipeline = gst.parse_launch(pipeline_str)
+        except glib.Error as exc:
+            logger.error("Failed to create pipeline: %s", exc)
+            raise RuntimeError(f"Pipeline creation failed: {exc}") from exc
 
-        # Get appsrc element (only present when not using v4l2src)
-        self.appsrc = self.pipeline.get_by_name("src")
-        if self.appsrc:
-            # Configure appsrc
-            self.appsrc.set_property("format", Gst.Format.TIME)
-            self.appsrc.set_property("is-live", True)
-            self.appsrc.set_property("block", False)
-            # Limit buffer queue to prevent memory leak (3 frames worth at 1080p YUYV = ~12MB)
-            frame_size = (
-                self.config.width * self.config.height * 2
-            )  # YUYV = 2 bytes/pixel
-            self.appsrc.set_property("max-bytes", frame_size * 3)
-            self.appsrc.set_property("max-buffers", 3)  # Also limit buffer count
-            # Drop old buffers when queue is full (live streaming - latency matters)
-            self.appsrc.set_property("leaky-type", 2)  # 2 = downstream (drop oldest)
-        elif not self.config.v4l2_device:
-            # Only error if we expected appsrc (no v4l2 device)
-            raise RuntimeError("Failed to get appsrc element")
+        self._configure_appsrc()
 
-        # Get webrtcbin if present
         self.webrtcbin = self.pipeline.get_by_name("webrtc")
         if self.webrtcbin:
             self._setup_webrtc()
 
-        # Set up bus for messages
         bus = self.pipeline.get_bus()
         bus.add_signal_watch()
         bus.connect("message::error", self._on_error)
         bus.connect("message::eos", self._on_eos)
         bus.connect("message::state-changed", self._on_state_changed)
 
-        # Start GLib main loop in separate thread
-        self._loop = GLib.MainLoop()
-        self._loop_thread = threading.Thread(target=self._loop.run, daemon=True)
-        self._loop_thread.start()
+        self._runtime.loop = glib.MainLoop()
+        self._runtime.loop_thread = threading.Thread(target=self._runtime.loop.run, daemon=True)
+        self._runtime.loop_thread.start()
 
-        # Start pipeline
-        ret = self.pipeline.set_state(Gst.State.PLAYING)
-        if ret == Gst.StateChangeReturn.FAILURE:
+        ret = self.pipeline.set_state(gst.State.PLAYING)
+        if ret == gst.StateChangeReturn.FAILURE:
             raise RuntimeError("Failed to start pipeline")
 
-        self._running = True
-        self._start_time = GLib.get_monotonic_time()
+        self._runtime.running = True
+        self._runtime.start_time = glib.get_monotonic_time()
         logger.info("Streaming pipeline started")
 
-        # Start signaling server for WebRTC
         if self.webrtcbin and _WS_AVAILABLE:
-            asyncio.create_task(self._start_signaling_server())
+            self._signaling.task = asyncio.create_task(self._start_signaling_server())
 
-    def _setup_webrtc(self):
-        """Configure WebRTC bin."""
-        # Connect to signals
+    def _setup_webrtc(self) -> None:
+        """Configure WebRTC bin signals and STUN server."""
         self.webrtcbin.connect("on-negotiation-needed", self._on_negotiation_needed)
         self.webrtcbin.connect("on-ice-candidate", self._on_ice_candidate)
         self.webrtcbin.connect("pad-added", self._on_pad_added)
-
-        # Add STUN server for NAT traversal
         self.webrtcbin.set_property("stun-server", "stun://stun.l.google.com:19302")
-
         logger.info("WebRTC configured")
 
-    def _on_negotiation_needed(self, webrtcbin):
+    def _on_negotiation_needed(self, webrtcbin: Any) -> None:
         """Handle WebRTC negotiation."""
         logger.debug("Negotiation needed")
-        promise = Gst.Promise.new_with_change_func(
-            self._on_offer_created, webrtcbin, None
-        )
+        gst = _GST_MODULES["Gst"]
+        promise = gst.Promise.new_with_change_func(self._on_offer_created, webrtcbin, None)
         webrtcbin.emit("create-offer", None, promise)
 
-    def _on_offer_created(self, promise, webrtcbin, _):
-        """Handle offer creation."""
+    def _on_offer_created(self, promise: Any, webrtcbin: Any, _user_data: Any) -> None:
+        """Handle WebRTC SDP offer creation."""
         logger.info("WebRTC offer created callback triggered")
         reply = promise.get_reply()
         if reply is None:
@@ -378,117 +207,93 @@ class IntelStreamingPipeline:
         if offer is None:
             logger.error("Offer is None in promise reply")
             return
-        promise = Gst.Promise.new()
-        webrtcbin.emit("set-local-description", offer, promise)
-        promise.interrupt()
+        gst = _GST_MODULES["Gst"]
+        local_promise = gst.Promise.new()
+        webrtcbin.emit("set-local-description", offer, local_promise)
+        local_promise.interrupt()
 
-        # Send offer to signaling server
         sdp_text = offer.sdp.as_text()
-        logger.debug(f"Created offer: {sdp_text[:100]}...")
+        logger.debug("Created offer: %s...", sdp_text[:100])
+        self._signaling.local_sdp = sdp_text
 
-        # Store for signaling
-        self._local_sdp = sdp_text
+    def _on_ice_candidate(self, webrtcbin: Any, mline_index: int, candidate: str) -> None:
+        """Handle WebRTC ICE candidate."""
+        del webrtcbin
+        logger.debug("ICE candidate: %s", candidate)
+        self._signaling.ice_candidates.append({"candidate": candidate, "sdpMLineIndex": mline_index})
 
-    def _on_ice_candidate(self, webrtcbin, mline_index, candidate):
-        """Handle ICE candidate."""
-        logger.debug(f"ICE candidate: {candidate}")
-        # Will be sent via signaling
-        if hasattr(self, "_ice_candidates"):
-            self._ice_candidates.append(
-                {"candidate": candidate, "sdpMLineIndex": mline_index}
-            )
+    def _on_pad_added(self, webrtcbin: Any, pad: Any) -> None:
+        """Handle new pad on webrtcbin."""
+        del webrtcbin
+        logger.debug("Pad added: %s", pad.get_name())
 
-    def _on_pad_added(self, webrtcbin, pad):
-        """Handle new pad."""
-        logger.debug(f"Pad added: {pad.get_name()}")
-
-    def _on_error(self, bus, message):
-        """Handle pipeline error."""
+    def _on_error(self, bus: Any, message: Any) -> None:
+        """Handle GStreamer bus error."""
+        del bus
         err, debug = message.parse_error()
-        logger.error(f"Pipeline error: {err.message}")
-        logger.debug(f"Debug info: {debug}")
+        logger.error("Pipeline error: %s", err.message)
+        logger.debug("Debug info: %s", debug)
 
-    def _on_eos(self, bus, message):
-        """Handle end of stream."""
+    def _on_eos(self, bus: Any, message: Any) -> None:
+        """Handle GStreamer end-of-stream."""
+        del bus, message
         logger.info("End of stream")
         self.stop()
 
-    def _on_state_changed(self, bus, message):
-        """Handle state changes."""
+    def _on_state_changed(self, bus: Any, message: Any) -> None:
+        """Handle GStreamer pipeline state changes."""
+        del bus
         if message.src == self.pipeline:
-            old, new, pending = message.parse_state_changed()
-            logger.debug(f"Pipeline state: {old.value_nick} -> {new.value_nick}")
+            old, new, _pending = message.parse_state_changed()
+            logger.debug("Pipeline state: %s -> %s", old.value_nick, new.value_nick)
 
-    def push_frame(self, frame: np.ndarray, timestamp_ns: Optional[int] = None):
-        """
-        Push a frame to the pipeline.
+    def _push_gst_buffer(self, buf: Any, timestamp_ns: int | None, label: str) -> bool:
+        """Timestamp and push a prepared GStreamer buffer to appsrc."""
+        gst = _GST_MODULES["Gst"]
+        glib = _GST_MODULES["GLib"]
+        if timestamp_ns is None:
+            timestamp_ns = (glib.get_monotonic_time() - self._runtime.start_time) * 1000
+        buf.pts = timestamp_ns
+        buf.dts = timestamp_ns
+        buf.duration = gst.SECOND // self.config.framerate
 
-        Args:
-            frame: BGRA numpy array of shape (height, width, 4)
-            timestamp_ns: Optional timestamp in nanoseconds
-        """
-        if not self._running or not self.appsrc:
+        ret = self.appsrc.emit("push-buffer", buf)
+        if ret != gst.FlowReturn.OK:
+            logger.warning("Failed to push %s buffer: %s", label, ret)
             return False
 
-        # Ensure frame is contiguous and correct format
+        self._runtime.frame_count += 1
+        return True
+
+    def push_frame(self, frame: np.ndarray, timestamp_ns: int | None = None) -> bool:
+        """Push a BGRA numpy frame of shape (height, width, 4) to the pipeline."""
+        if not self._runtime.running or not self.appsrc:
+            return False
+
         if frame.dtype != np.uint8:
             frame = frame.astype(np.uint8)
         if not frame.flags["C_CONTIGUOUS"]:
             frame = np.ascontiguousarray(frame)
 
-        # Create GStreamer buffer
+        gst = _GST_MODULES["Gst"]
         data = frame.tobytes()
-        buf = Gst.Buffer.new_allocate(None, len(data), None)
+        buf = gst.Buffer.new_allocate(None, len(data), None)
         buf.fill(0, data)
+        return self._push_gst_buffer(buf, timestamp_ns, "BGRA")
 
-        # Set timestamp
-        if timestamp_ns is None:
-            timestamp_ns = (GLib.get_monotonic_time() - self._start_time) * 1000
-        buf.pts = timestamp_ns
-        buf.dts = timestamp_ns
-        buf.duration = Gst.SECOND // self.config.framerate
-
-        # Push to appsrc
-        ret = self.appsrc.emit("push-buffer", buf)
-        if ret != Gst.FlowReturn.OK:
-            logger.warning(f"Failed to push buffer: {ret}")
-            return False
-
-        self._frame_count += 1
-        return True
-
-    def push_frame_bgr(self, frame_bgr: np.ndarray):
-        """
-        Push a BGR frame (convert to BGRA first).
-
-        Args:
-            frame_bgr: BGR numpy array of shape (height, width, 3)
-        """
-        # Add alpha channel
-        h, w = frame_bgr.shape[:2]
-        frame_bgra = np.zeros((h, w, 4), dtype=np.uint8)
+    def push_frame_bgr(self, frame_bgr: np.ndarray) -> bool:
+        """Push a BGR numpy frame of shape (height, width, 3) after converting to BGRA."""
+        height, width = frame_bgr.shape[:2]
+        frame_bgra = np.zeros((height, width, 4), dtype=np.uint8)
         frame_bgra[:, :, :3] = frame_bgr
         frame_bgra[:, :, 3] = 255
         return self.push_frame(frame_bgra)
 
-    def push_frame_yuyv(
-        self, frame_yuyv: np.ndarray, timestamp_ns: Optional[int] = None
-    ):
-        """
-        Push a YUYV frame directly to the pipeline.
-
-        This is the most efficient method when the pipeline is configured with
-        input_format='yuyv'. The VA-API encoder handles YUY2→NV12 conversion
-        in hardware with zero CPU overhead.
-
-        Args:
-            frame_yuyv: YUYV numpy array (flat bytes or shaped)
-            timestamp_ns: Optional timestamp in nanoseconds
-        """
-        if not self._running or not self.appsrc:
+    def push_frame_yuyv(self, frame_yuyv: np.ndarray | bytes, timestamp_ns: int | None = None) -> bool:
+        """Push a YUYV frame directly to the pipeline."""
+        if not self._runtime.running or not self.appsrc:
             return False
 
-        # Ensure frame is contiguous
         if isinstance(frame_yuyv, np.ndarray):
             if not frame_yuyv.flags["C_CONTIGUOUS"]:
                 frame_yuyv = np.ascontiguousarray(frame_yuyv)
@@ -496,61 +301,44 @@ class IntelStreamingPipeline:
         else:
             data = bytes(frame_yuyv)
 
-        # Create GStreamer buffer - new_wrapped takes ownership, avoids extra copy
-        buf = Gst.Buffer.new_wrapped(data)
+        gst = _GST_MODULES["Gst"]
+        buf = gst.Buffer.new_wrapped(data)
+        return self._push_gst_buffer(buf, timestamp_ns, "YUYV")
 
-        # Set timestamp
-        if timestamp_ns is None:
-            timestamp_ns = (GLib.get_monotonic_time() - self._start_time) * 1000
-        buf.pts = timestamp_ns
-        buf.dts = timestamp_ns
-        buf.duration = Gst.SECOND // self.config.framerate
-
-        # Push to appsrc
-        ret = self.appsrc.emit("push-buffer", buf)
-        if ret != Gst.FlowReturn.OK:
-            logger.warning(f"Failed to push YUYV buffer: {ret}")
-            return False
-
-        self._frame_count += 1
-        return True
-
-    def stop(self):
-        """Stop the streaming pipeline."""
-        if not self._running:
+    def stop(self) -> None:
+        """Stop the streaming pipeline and clean up background tasks."""
+        if not self._runtime.running:
             return
 
-        self._running = False
+        self._runtime.running = False
 
-        # Stop signaling server
-        if self._signaling_server:
-            self._signaling_server.close()
+        if self._signaling.server:
+            self._signaling.server.close()
 
-        # Send EOS and wait for pipeline to finish
+        if self._signaling.task and not self._signaling.task.done():
+            self._signaling.task.cancel()
+        self._signaling.task = None
+
         if self.appsrc:
             self.appsrc.emit("end-of-stream")
 
         if self.pipeline:
-            self.pipeline.set_state(Gst.State.NULL)
+            self.pipeline.set_state(_GST_MODULES["Gst"].State.NULL)
 
-        # Stop main loop
-        if self._loop:
-            self._loop.quit()
+        if self._runtime.loop:
+            self._runtime.loop.quit()
 
-        logger.info(f"Pipeline stopped. Frames processed: {self._frame_count}")
+        logger.info("Pipeline stopped. Frames processed: %s", self._runtime.frame_count)
 
-    def get_stats(self) -> dict:
+    def get_stats(self) -> dict[str, Any]:
         """Get streaming statistics."""
-        elapsed = (
-            (GLib.get_monotonic_time() - self._start_time) / 1_000_000
-            if self._start_time
-            else 0
-        )
-        fps = self._frame_count / elapsed if elapsed > 0 else 0
+        glib = _GST_MODULES["GLib"]
+        elapsed = (glib.get_monotonic_time() - self._runtime.start_time) / 1_000_000 if self._runtime.start_time else 0
+        fps = self._runtime.frame_count / elapsed if elapsed > 0 else 0
 
         return {
-            "running": self._running,
-            "frames": self._frame_count,
+            "running": self._runtime.running,
+            "frames": self._runtime.frame_count,
             "elapsed_seconds": elapsed,
             "fps": fps,
             "encoder": self._get_encoder_element(),
@@ -558,222 +346,119 @@ class IntelStreamingPipeline:
             "bitrate_kbps": self.config.bitrate,
         }
 
-    # WebRTC Signaling Server
-    async def _start_signaling_server(self):
+    def _apply_sdp_answer(self, sdp: str) -> None:
+        """Apply a remote WebRTC SDP answer to webrtcbin."""
+        gst = _GST_MODULES["Gst"]
+        gst_sdp = _GST_MODULES["GstSdp"]
+        gst_webrtc = _GST_MODULES["GstWebRTC"]
+        _res, sdpmsg = gst_sdp.SDPMessage.new()
+        gst_sdp.sdp_message_parse_buffer(bytes(sdp, "utf-8"), sdpmsg)
+        answer = gst_webrtc.WebRTCSessionDescription.new(gst_webrtc.WebRTCSDPType.ANSWER, sdpmsg)
+        promise = gst.Promise.new()
+        self.webrtcbin.emit("set-remote-description", answer, promise)
+        promise.interrupt()
+        logger.info("Set remote description from answer")
+
+    async def _handle_signaling_message(self, websocket: Any, client_id: int, raw_message: str) -> None:
+        """Handle a single JSON signaling message from a WebRTC client."""
+        data = json.loads(raw_message)
+        msg_type = data.get("type")
+
+        if msg_type == "request_offer":
+            logger.info("Client %s requested offer, have SDP: %s", client_id, bool(self._signaling.local_sdp))
+            if self._signaling.local_sdp:
+                logger.info("Sending offer to client %s", client_id)
+                await websocket.send(json.dumps({"type": "offer", "sdp": self._signaling.local_sdp}))
+                logger.info("Sending %s ICE candidates", len(self._signaling.ice_candidates))
+                for candidate in self._signaling.ice_candidates:
+                    await websocket.send(json.dumps({"type": "ice-candidate", **candidate}))
+            else:
+                logger.warning("No SDP offer available yet for client %s", client_id)
+            return
+
+        if msg_type == "answer":
+            sdp = data.get("sdp")
+            if sdp and self.webrtcbin:
+                self._apply_sdp_answer(sdp)
+            return
+
+        if msg_type == "ice-candidate":
+            candidate = data.get("candidate")
+            sdp_mline_index = data.get("sdpMLineIndex", 0)
+            if candidate and self.webrtcbin:
+                self.webrtcbin.emit("add-ice-candidate", sdp_mline_index, candidate)
+
+    async def _start_signaling_server(self) -> None:
         """Start WebSocket signaling server for WebRTC."""
-        if not _WS_AVAILABLE:
+        ws_serve = _WS_DEPS.get("serve")
+        if not _WS_AVAILABLE or ws_serve is None:
             logger.warning("WebSocket not available, skipping signaling server")
             return
 
-        self._ice_candidates = []
+        self._signaling.ice_candidates = []
 
-        async def handle_client(websocket, path):
-            """Handle WebRTC signaling for a client."""
+        async def handle_client(websocket: Any, path: str = "") -> None:
+            del path
             client_id = id(websocket)
-            logger.info(f"WebRTC client connected: {client_id}")
-
+            logger.info("WebRTC client connected: %s", client_id)
             try:
                 async for message in websocket:
-                    data = json.loads(message)
-                    msg_type = data.get("type")
-
-                    if msg_type == "request_offer":
-                        # Client wants to connect, send our offer
-                        logger.info(
-                            f"Client {client_id} requested offer, have SDP: {hasattr(self, '_local_sdp')}"
-                        )
-                        if hasattr(self, "_local_sdp") and self._local_sdp:
-                            logger.info(f"Sending offer to client {client_id}")
-                            await websocket.send(
-                                json.dumps({"type": "offer", "sdp": self._local_sdp})
-                            )
-                            # Send ICE candidates
-                            logger.info(
-                                f"Sending {len(self._ice_candidates)} ICE candidates"
-                            )
-                            for candidate in self._ice_candidates:
-                                await websocket.send(
-                                    json.dumps({"type": "ice-candidate", **candidate})
-                                )
-                        else:
-                            logger.warning(
-                                f"No SDP offer available yet for client {client_id}"
-                            )
-
-                    elif msg_type == "answer":
-                        # Client sent answer
-                        sdp = data.get("sdp")
-                        if sdp and self.webrtcbin:
-                            res, sdpmsg = GstSdp.SDPMessage.new()
-                            GstSdp.sdp_message_parse_buffer(bytes(sdp, "utf-8"), sdpmsg)
-                            answer = GstWebRTC.WebRTCSessionDescription.new(
-                                GstWebRTC.WebRTCSDPType.ANSWER, sdpmsg
-                            )
-                            promise = Gst.Promise.new()
-                            self.webrtcbin.emit(
-                                "set-remote-description", answer, promise
-                            )
-                            promise.interrupt()
-                            logger.info("Set remote description from answer")
-
-                    elif msg_type == "ice-candidate":
-                        # Client sent ICE candidate
-                        candidate = data.get("candidate")
-                        sdp_mline_index = data.get("sdpMLineIndex", 0)
-                        if candidate and self.webrtcbin:
-                            self.webrtcbin.emit(
-                                "add-ice-candidate", sdp_mline_index, candidate
-                            )
-
-            except Exception as e:
-                logger.error(f"Signaling error: {e}")
+                    await self._handle_signaling_message(websocket, client_id, message)
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.error("Signaling error: %s", exc)
             finally:
-                logger.info(f"WebRTC client disconnected: {client_id}")
+                logger.info("WebRTC client disconnected: %s", client_id)
 
         try:
-            self._signaling_server = await ws_serve(
-                handle_client, "0.0.0.0", self.config.signaling_port
+            self._signaling.server = await ws_serve(
+                handle_client,
+                self.config.signaling_host,
+                self.config.signaling_port,
             )
             logger.info(
-                f"WebRTC signaling server started on port {self.config.signaling_port}"
+                "WebRTC signaling server started on %s:%s",
+                self.config.signaling_host,
+                self.config.signaling_port,
             )
-            await self._signaling_server.wait_closed()
-        except Exception as e:
-            logger.error(f"Signaling server error: {e}")
+            await self._signaling.server.wait_closed()
+        except (OSError, RuntimeError) as exc:
+            logger.error("Signaling server error: %s", exc)
 
     @property
     def is_running(self) -> bool:
-        return self._running
+        """Return whether the streaming pipeline is currently running."""
+        return self._runtime.running
+
+    @property
+    def signaling_task(self) -> asyncio.Task[None] | None:
+        """Return the active WebRTC signaling background task, if any."""
+        return self._signaling.task
 
 
-class MJPEGStreamServer:
-    """
-    Simple MJPEG HTTP server for browser preview.
-
-    Uses VA-API JPEG encoder for hardware-accelerated encoding.
-    Lower latency than WebRTC for simple preview use cases.
-    """
-
-    def __init__(self, port: int = 8766, width: int = 640, height: int = 360):
-        self.port = port
-        self.width = width
-        self.height = height
-        self._running = False
-        self._frame: Optional[bytes] = None
-        self._frame_lock = threading.Lock()
-        self._server = None
-
-    async def start(self):
-        """Start the MJPEG server."""
-        from aiohttp import web
-
-        app = web.Application()
-        app.router.add_get("/stream.mjpeg", self._handle_stream)
-        app.router.add_get("/snapshot.jpg", self._handle_snapshot)
-        app.router.add_get("/stats", self._handle_stats)
-
-        runner = web.AppRunner(app)
-        await runner.setup()
-        self._server = web.TCPSite(runner, "0.0.0.0", self.port)
-        await self._server.start()
-
-        self._running = True
-        logger.info(f"MJPEG server started on port {self.port}")
-
-    async def _handle_stream(self, request):
-        """Handle MJPEG stream request."""
-        response = web.StreamResponse()
-        response.content_type = "multipart/x-mixed-replace; boundary=frame"
-        await response.prepare(request)
-
-        while self._running:
-            with self._frame_lock:
-                frame_data = self._frame
-
-            if frame_data:
-                await response.write(
-                    b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n\r\n" + frame_data + b"\r\n"
-                )
-
-            await asyncio.sleep(1 / 30)  # 30 FPS max
-
-        return response
-
-    async def _handle_snapshot(self, request):
-        """Handle single frame snapshot request."""
-        with self._frame_lock:
-            frame_data = self._frame
-
-        if frame_data:
-            return web.Response(body=frame_data, content_type="image/jpeg")
-        else:
-            return web.Response(status=503, text="No frame available")
-
-    async def _handle_stats(self, request):
-        """Return server stats as JSON."""
-        return web.json_response(
-            {
-                "running": self._running,
-                "resolution": f"{self.width}x{self.height}",
-                "has_frame": self._frame is not None,
-            }
-        )
-
-    def push_frame(self, frame_bgr: np.ndarray):
-        """
-        Push a BGR frame to the server.
-
-        Uses hardware JPEG encoding if available.
-        """
-        import cv2
-
-        # Resize if needed
-        h, w = frame_bgr.shape[:2]
-        if w != self.width or h != self.height:
-            frame_bgr = cv2.resize(frame_bgr, (self.width, self.height))
-
-        # Encode to JPEG (TODO: use VA-API JPEG encoder)
-        _, jpeg_data = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
-
-        with self._frame_lock:
-            self._frame = jpeg_data.tobytes()
-
-    def stop(self):
-        """Stop the server."""
-        self._running = False
-
-
-# Convenience function to create pipeline with optimal settings
 def create_intel_pipeline(
     width: int = 1920,
     height: int = 1080,
     framerate: int = 30,
     flip: bool = False,
-    v4l2_device: Optional[str] = None,
+    v4l2_device: str | None = None,
 ) -> IntelStreamingPipeline:
-    """
-    Create an Intel streaming pipeline with optimal settings.
-
-    Args:
-        width: Video width
-        height: Video height
-        framerate: Target framerate
-        flip: Enable horizontal flip (for Google Meet)
-        v4l2_device: Optional v4l2 device for Google Meet output
-
-    Returns:
-        Configured IntelStreamingPipeline
-    """
+    """Create an Intel streaming pipeline with optimal VA-API H.264 settings."""
     config = StreamConfig(
         width=width,
         height=height,
         framerate=framerate,
         flip=flip,
         v4l2_device=v4l2_device,
-        encoder="va",  # Use VA-API (most compatible)
-        codec="h264",  # H.264 for WebRTC compatibility
-        bitrate=4000,  # 4 Mbps for 1080p
+        encoder="va",
+        codec="h264",
+        bitrate=4000,
     )
-
     return IntelStreamingPipeline(config)
+
+
+__all__ = [
+    "IntelStreamingPipeline",
+    "MJPEGStreamServer",
+    "StreamConfig",
+    "create_intel_pipeline",
+]
