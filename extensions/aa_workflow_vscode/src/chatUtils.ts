@@ -54,6 +54,40 @@ export interface OpenChatOptions {
   autoSelect?: boolean;
 }
 
+export interface ComposerEntry {
+  composerId: string;
+  name?: string;
+  subtitle?: string;
+  createdAt?: number | string;
+  lastUpdatedAt?: number;
+}
+
+export interface ComposerData {
+  allComposers?: ComposerEntry[];
+  selectedComposerIds?: string[];
+}
+
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+const SQLITE3_CANDIDATES = [
+  "/usr/bin/sqlite3",
+  "/usr/local/bin/sqlite3",
+  "/bin/sqlite3",
+] as const;
+
+export function resolveSqlite3Path(
+  existsFn: (filePath: string) => boolean = fs.existsSync,
+): string {
+  for (const candidate of SQLITE3_CANDIDATES) {
+    if (existsFn(candidate)) {
+      return candidate;
+    }
+  }
+  return SQLITE3_CANDIDATES[0];
+}
+
 // ============================================================================
 // ydotool Key Sending (Wayland compatible)
 // ============================================================================
@@ -63,8 +97,8 @@ const YDOTOOL_ENV = { ...process.env, YDOTOOL_SOCKET: "/tmp/.ydotool_socket" };
 // Key codes for ydotool (from /usr/include/linux/input-event-codes.h)
 const KEY_CODES = {
   ENTER: ["28:1", "28:0"],
-  CTRL_V: ["29:1", "47:1", "47:0", "29:0"],  // Ctrl+V
-  CTRL_SHIFT_L: ["29:1", "42:1", "38:1", "38:0", "42:0", "29:0"],  // Ctrl+Shift+L
+  CTRL_V: ["29:1", "47:1", "47:0", "29:0"], // Ctrl+V
+  CTRL_SHIFT_L: ["29:1", "42:1", "38:1", "38:0", "42:0", "29:0"], // Ctrl+Shift+L
   ESC: ["1:1", "1:0"],
   TAB: ["15:1", "15:0"],
   DOWN: ["108:1", "108:0"],
@@ -126,8 +160,15 @@ export function sleep(ms: number): Promise<void> {
  * Get the workspace storage directory for the current workspace
  */
 function getWorkspaceStorageDir(): string | null {
-  const workspaceStorageDir = path.join(os.homedir(), ".config", "Cursor", "User", "workspaceStorage");
-  const currentWorkspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri.toString();
+  const workspaceStorageDir = path.join(
+    os.homedir(),
+    ".config",
+    "Cursor",
+    "User",
+    "workspaceStorage",
+  );
+  const currentWorkspaceUri =
+    vscode.workspace.workspaceFolders?.[0]?.uri.toString();
 
   if (!fs.existsSync(workspaceStorageDir) || !currentWorkspaceUri) {
     return null;
@@ -135,10 +176,16 @@ function getWorkspaceStorageDir(): string | null {
 
   const storageDirs = fs.readdirSync(workspaceStorageDir);
   for (const dir of storageDirs) {
-    const workspaceJsonPath = path.join(workspaceStorageDir, dir, "workspace.json");
+    const workspaceJsonPath = path.join(
+      workspaceStorageDir,
+      dir,
+      "workspace.json",
+    );
     if (fs.existsSync(workspaceJsonPath)) {
       try {
-        const workspaceJson = JSON.parse(fs.readFileSync(workspaceJsonPath, "utf8"));
+        const workspaceJson = JSON.parse(
+          fs.readFileSync(workspaceJsonPath, "utf8"),
+        );
         if (workspaceJson.folder === currentWorkspaceUri) {
           return path.join(workspaceStorageDir, dir);
         }
@@ -153,7 +200,7 @@ function getWorkspaceStorageDir(): string | null {
 /**
  * Get composer data from Cursor's SQLite database
  */
-export function getComposerData(): any | null {
+export function getComposerData(): ComposerData | null {
   const storageDir = getWorkspaceStorageDir();
   if (!storageDir) {
     log("getComposerData: No storage dir found");
@@ -169,20 +216,30 @@ export function getComposerData(): any | null {
 
   try {
     const query = `SELECT value FROM ItemTable WHERE key = 'composer.composerData'`;
-    const result = spawnSync("sqlite3", [dbPath, query], { encoding: "utf8", timeout: 5000 });
+    const result = spawnSync(resolveSqlite3Path(), [dbPath, query], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
 
     if (result.error) {
       log("getComposerData: sqlite3 error: " + result.error);
       return null;
     }
     if (result.status !== 0) {
-      log("getComposerData: sqlite3 exit code: " + result.status + " stderr: " + result.stderr);
+      log(
+        "getComposerData: sqlite3 exit code: " +
+          result.status +
+          " stderr: " +
+          result.stderr,
+      );
       return null;
     }
 
     if (result.stdout?.trim()) {
-      const data = JSON.parse(result.stdout.trim());
-      log(`getComposerData: Found ${data.allComposers?.length || 0} composers, selectedIds: ${JSON.stringify(data.selectedComposerIds)}`);
+      const data = JSON.parse(result.stdout.trim()) as ComposerData;
+      log(
+        `getComposerData: Found ${data.allComposers?.length || 0} composers, selectedIds: ${JSON.stringify(data.selectedComposerIds)}`,
+      );
       return data;
     }
     log("getComposerData: No data returned from sqlite3");
@@ -199,7 +256,9 @@ export function getChatNameById(chatId: string): string | null {
   const composerData = getComposerData();
   if (!composerData) return null;
 
-  const chat = (composerData.allComposers || []).find((c: any) => c.composerId === chatId);
+  const chat = (composerData.allComposers || []).find(
+    (c: ComposerEntry) => c.composerId === chatId,
+  );
   return chat?.name || chat?.subtitle || null;
 }
 
@@ -225,13 +284,17 @@ export function getActiveChatId(): string | null {
   const allComposers = composerData.allComposers || [];
   if (allComposers.length > 0) {
     // Sort by createdAt descending to get most recent
-    const sorted = [...allComposers].sort((a: any, b: any) => {
-      const aTime = a.lastUpdatedAt || a.createdAt || 0;
-      const bTime = b.lastUpdatedAt || b.createdAt || 0;
-      return bTime - aTime;
-    });
+    const sorted = [...allComposers].sort(
+      (a: ComposerEntry, b: ComposerEntry) => {
+        const aTime = Number(a.lastUpdatedAt || a.createdAt || 0);
+        const bTime = Number(b.lastUpdatedAt || b.createdAt || 0);
+        return bTime - aTime;
+      },
+    );
     const mostRecent = sorted[0]?.composerId;
-    log("getActiveChatId: Found from allComposers (most recent): " + mostRecent);
+    log(
+      "getActiveChatId: Found from allComposers (most recent): " + mostRecent,
+    );
     return mostRecent || null;
   }
 
@@ -242,14 +305,18 @@ export function getActiveChatId(): string | null {
 /**
  * Get all chats from the database
  */
-export function getAllChats(): Array<{ id: string; name: string; createdAt: string }> {
+export function getAllChats(): Array<{
+  id: string;
+  name: string;
+  createdAt: string;
+}> {
   const composerData = getComposerData();
   if (!composerData) return [];
 
-  return (composerData.allComposers || []).map((c: any) => ({
+  return (composerData.allComposers || []).map((c: ComposerEntry) => ({
     id: c.composerId,
     name: c.name || c.subtitle || "Untitled",
-    createdAt: c.createdAt || "",
+    createdAt: c.createdAt !== undefined ? String(c.createdAt) : "",
   }));
 }
 
@@ -263,11 +330,15 @@ export function getAllChats(): Array<{ id: string; name: string; createdAt: stri
  * @param options Chat creation options
  * @returns The new chat ID if available, or null
  */
-export async function createNewChat(options: ChatOptions = {}): Promise<string | null> {
+export async function createNewChat(
+  options: ChatOptions = {},
+): Promise<string | null> {
   const delay = options.delay || 150;
   const previousChatId = options.returnToPrevious ? getActiveChatId() : null;
 
-  logger.log(`Creating new chat, returnToPrevious: ${options.returnToPrevious}`);
+  logger.log(
+    `Creating new chat, returnToPrevious: ${options.returnToPrevious}`,
+  );
 
   // Save original clipboard if we need to paste
   let originalClipboard: string | undefined;
@@ -336,7 +407,10 @@ export async function createNewChat(options: ChatOptions = {}): Promise<string |
  * @param chatId The Cursor composer UUID
  * @param options Open options
  */
-export async function openChatById(chatId: string, options: OpenChatOptions = {}): Promise<boolean> {
+export async function openChatById(
+  chatId: string,
+  options: OpenChatOptions = {},
+): Promise<boolean> {
   const chatName = getChatNameById(chatId);
   return openChatByName(chatName || "", { ...options, chatId });
 }
@@ -347,11 +421,17 @@ export async function openChatById(chatId: string, options: OpenChatOptions = {}
  * @param chatName The chat name to search for
  * @param options Open options
  */
-export async function openChatByName(chatName: string, options: OpenChatOptions = {}): Promise<boolean> {
+export async function openChatByName(
+  chatName: string,
+  options: OpenChatOptions = {},
+): Promise<boolean> {
   try {
     // Open Quick Open with chat search
     const searchQuery = chatName ? `chat:${chatName}` : "chat:";
-    await vscode.commands.executeCommand("workbench.action.quickOpen", searchQuery);
+    await vscode.commands.executeCommand(
+      "workbench.action.quickOpen",
+      searchQuery,
+    );
 
     // Auto-select first result if requested
     if (options.autoSelect) {
@@ -362,42 +442,6 @@ export async function openChatByName(chatName: string, options: OpenChatOptions 
     return true;
   } catch (e) {
     logger.error("openChatByName failed", e);
-    return false;
-  }
-}
-
-/**
- * Send a mouse click via ydotool
- * @param button 0=left, 1=right, 2=middle
- * @param doubleClick If true, send double-click
- */
-function sendMouseClick(button: number = 0, doubleClick: boolean = false): boolean {
-  try {
-    // ydotool click format: button code (0x00=left, 0x01=right, 0x02=middle)
-    // For double-click, we send two clicks in quick succession
-    const buttonCode = button.toString(16).padStart(2, '0');
-
-    if (doubleClick) {
-      // Send two clicks with minimal delay
-      const result1 = spawnSync("/usr/bin/ydotool", ["click", `0xC0${buttonCode}`], {
-        env: YDOTOOL_ENV,
-        timeout: 5000,
-      });
-      // Small delay between clicks
-      const result2 = spawnSync("/usr/bin/ydotool", ["click", `0xC0${buttonCode}`], {
-        env: YDOTOOL_ENV,
-        timeout: 5000,
-      });
-      return result1.status === 0 && result2.status === 0;
-    } else {
-      const result = spawnSync("/usr/bin/ydotool", ["click", `0xC0${buttonCode}`], {
-        env: YDOTOOL_ENV,
-        timeout: 5000,
-      });
-      return result.status === 0;
-    }
-  } catch (e) {
-    log("sendMouseClick failed: " + e);
     return false;
   }
 }
@@ -437,7 +481,10 @@ function typeText(text: string): boolean {
  * @param chatId The chat ID to rename
  * @param newName The new name
  */
-export async function renameChat(chatId: string, newName: string): Promise<boolean> {
+export async function renameChat(
+  chatId: string,
+  newName: string,
+): Promise<boolean> {
   log("========================================");
   log("renameChat called");
   log("  chatId: " + chatId);
@@ -447,7 +494,9 @@ export async function renameChat(chatId: string, newName: string): Promise<boole
   try {
     // Get the current chat info
     const composerData = getComposerData();
-    const chat = composerData?.allComposers?.find((c: any) => c.composerId === chatId);
+    const chat = composerData?.allComposers?.find(
+      (c: ComposerEntry) => c.composerId === chatId,
+    );
     if (!chat) {
       log("ERROR: Chat not found in database");
       return false;
@@ -496,7 +545,10 @@ export async function renameChat(chatId: string, newName: string): Promise<boole
         log("Approach 3: Focus chat via quick open, then F2...");
 
         // Use quick open to focus the specific chat
-        await vscode.commands.executeCommand("workbench.action.quickOpen", `chat:${currentName}`);
+        await vscode.commands.executeCommand(
+          "workbench.action.quickOpen",
+          `chat:${currentName}`,
+        );
         await sleep(300);
         sendEnter(); // Select the chat
         await sleep(500);
@@ -516,8 +568,10 @@ export async function renameChat(chatId: string, newName: string): Promise<boole
 
         // Try the editor rename command
         try {
-          await vscode.commands.executeCommand("workbench.action.editor.changeLanguageMode");
-        } catch (e) {
+          await vscode.commands.executeCommand(
+            "workbench.action.editor.changeLanguageMode",
+          );
+        } catch {
           // Ignore - just trying different commands
         }
         await sleep(200);
@@ -558,7 +612,9 @@ export async function renameChat(chatId: string, newName: string): Promise<boole
         // Verify the rename worked
         log("Verifying rename...");
         const newData = getComposerData();
-        const updatedChat = newData?.allComposers?.find((c: any) => c.composerId === chatId);
+        const updatedChat = newData?.allComposers?.find(
+          (c: ComposerEntry) => c.composerId === chatId,
+        );
         const updatedName = updatedChat?.name || "Untitled";
         log("Updated name: '" + updatedName + "'");
 
@@ -574,9 +630,8 @@ export async function renameChat(chatId: string, newName: string): Promise<boole
         // Press Escape to cancel any partial state
         sendEscape();
         await sleep(300);
-
-      } catch (e: any) {
-        log("Approach " + (i + 1) + " error: " + e.message);
+      } catch (e: unknown) {
+        log("Approach " + (i + 1) + " error: " + getErrorMessage(e));
         sendEscape();
         await sleep(200);
       }
@@ -589,9 +644,8 @@ export async function renameChat(chatId: string, newName: string): Promise<boole
     sendEscape();
 
     return false;
-
-  } catch (e: any) {
-    log("renameChat error: " + e.message);
+  } catch (e: unknown) {
+    log("renameChat error: " + getErrorMessage(e));
     return false;
   }
 }
@@ -616,24 +670,35 @@ export async function launchIssueChat(
     summary?: string;
     returnToPrevious?: boolean;
     autoApprove?: boolean;
-    renameDelay?: number;  // Delay before renaming (default: 3000ms)
-    customPrompt?: string;  // Full custom prompt to use instead of default
-  } = {}
+    renameDelay?: number; // Delay before renaming (default: 3000ms)
+    customPrompt?: string; // Full custom prompt to use instead of default
+  } = {},
 ): Promise<string | null> {
   const delay = 150;
-  const renameDelay = options.renameDelay || 3000;
 
   // Show output channel so user can see logs
   showOutput();
 
   log("===== LAUNCH ISSUE CHAT STARTING =====");
   log("Issue key: " + issueKey);
-  log("Options: " + JSON.stringify({ ...options, customPrompt: options.customPrompt ? `[${options.customPrompt.length} chars]` : undefined }));
+  log(
+    "Options: " +
+      JSON.stringify({
+        ...options,
+        customPrompt: options.customPrompt
+          ? `[${options.customPrompt.length} chars]`
+          : undefined,
+      }),
+  );
 
   // Get previous chat ID AND all existing composer IDs before creating new one
   const previousChatId = getActiveChatId();
   const composerDataBefore = getComposerData();
-  const existingIds = new Set((composerDataBefore?.allComposers || []).map((c: any) => c.composerId));
+  const existingIds = new Set(
+    (composerDataBefore?.allComposers || []).map(
+      (c: ComposerEntry) => c.composerId,
+    ),
+  );
 
   log("Previous chat ID: " + previousChatId);
   log("Existing composer count: " + existingIds.size);
@@ -710,27 +775,37 @@ Please execute this skill to analyze the issue and prepare a work plan.`;
 
     if (!newChatId) {
       // Fallback: get the most recently created one
-      const sorted = [...allComposersAfter].sort((a: any, b: any) => {
-        return (b.createdAt || 0) - (a.createdAt || 0);
-      });
+      const sorted = [...allComposersAfter].sort(
+        (a: ComposerEntry, b: ComposerEntry) => {
+          return Number(b.createdAt || 0) - Number(a.createdAt || 0);
+        },
+      );
       newChatId = sorted[0]?.composerId || null;
       log("Fallback: using most recent chat ID: " + newChatId);
     }
 
     // Return to previous chat if requested
-    if (options.returnToPrevious && previousChatId && previousChatId !== newChatId) {
+    if (
+      options.returnToPrevious &&
+      previousChatId &&
+      previousChatId !== newChatId
+    ) {
       log("Returning to previous chat: " + previousChatId);
       await sleep(delay * 2);
       await openChatById(previousChatId, { autoSelect: true });
     } else if (previousChatId === newChatId) {
-      log("WARNING: New chat ID same as previous - chat detection may have failed");
+      log(
+        "WARNING: New chat ID same as previous - chat detection may have failed",
+      );
     }
 
     // Note: Cursor auto-names chats based on the first message content
     // Since our message starts with the issue key, the chat should be named appropriately
     // Programmatic renaming is NOT supported by Cursor's API (composer.updateTitle doesn't work)
     if (newChatId && newChatId !== previousChatId) {
-      log("Chat created successfully. Cursor will auto-name it based on first message.");
+      log(
+        "Chat created successfully. Cursor will auto-name it based on first message.",
+      );
       log("Expected name pattern: '" + issueKey + " - Sprint Autopilot...'");
     } else {
       log("No new chat ID found or same as previous");
@@ -765,52 +840,79 @@ export async function openIssueChat(issueKey: string): Promise<boolean> {
  * @param command The command to execute
  * @param args Command arguments
  */
+function asOptionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asOptionalBoolean(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
 export async function handleExternalChatCommand(
   command: string,
-  args: Record<string, any>
-): Promise<{ success: boolean; result?: any; error?: string }> {
+  args: Record<string, unknown>,
+): Promise<{ success: boolean; result?: unknown; error?: string }> {
   try {
     switch (command) {
-      case "createChat":
+      case "createChat": {
         const chatId = await createNewChat({
-          message: args.message,
-          title: args.title,
-          returnToPrevious: args.returnToPrevious,
-          autoSubmit: args.autoSubmit,
+          message: asOptionalString(args.message),
+          title: asOptionalString(args.title),
+          returnToPrevious: asOptionalBoolean(args.returnToPrevious),
+          autoSubmit: asOptionalBoolean(args.autoSubmit),
         });
         return { success: true, result: { chatId } };
+      }
 
-      case "openChat":
-        const opened = args.chatId
-          ? await openChatById(args.chatId, { autoSelect: args.autoSelect })
-          : await openChatByName(args.chatName || "", { autoSelect: args.autoSelect });
+      case "openChat": {
+        const chatIdArg = asOptionalString(args.chatId);
+        const autoSelect = asOptionalBoolean(args.autoSelect);
+        const opened = chatIdArg
+          ? await openChatById(chatIdArg, { autoSelect })
+          : await openChatByName(asOptionalString(args.chatName) || "", {
+              autoSelect,
+            });
         return { success: opened };
+      }
 
-      case "renameChat":
-        const renamed = await renameChat(args.chatId, args.newName);
+      case "renameChat": {
+        const renamed = await renameChat(
+          asOptionalString(args.chatId) || "",
+          asOptionalString(args.newName) || "",
+        );
         return { success: renamed };
+      }
 
-      case "launchIssueChat":
-        const issueChatId = await launchIssueChat(args.issueKey, {
-          summary: args.summary,
-          returnToPrevious: args.returnToPrevious,
-          autoApprove: args.autoApprove,
-        });
+      case "launchIssueChat": {
+        const issueChatId = await launchIssueChat(
+          asOptionalString(args.issueKey) || "",
+          {
+            summary: asOptionalString(args.summary),
+            returnToPrevious: asOptionalBoolean(args.returnToPrevious),
+            autoApprove: asOptionalBoolean(args.autoApprove),
+          },
+        );
         return { success: !!issueChatId, result: { chatId: issueChatId } };
+      }
 
-      case "getActiveChat":
+      case "getActiveChat": {
         const activeId = getActiveChatId();
         const activeName = activeId ? getChatNameById(activeId) : null;
-        return { success: true, result: { chatId: activeId, chatName: activeName } };
+        return {
+          success: true,
+          result: { chatId: activeId, chatName: activeName },
+        };
+      }
 
-      case "listChats":
+      case "listChats": {
         const chats = getAllChats();
         return { success: true, result: { chats } };
+      }
 
       default:
         return { success: false, error: `Unknown command: ${command}` };
     }
-  } catch (e: any) {
-    return { success: false, error: e.message };
+  } catch (e: unknown) {
+    return { success: false, error: getErrorMessage(e) };
   }
 }
