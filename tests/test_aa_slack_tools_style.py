@@ -4,11 +4,27 @@ import json
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastmcp import FastMCP
+from mcp.types import TextContent
+from pydantic import ValidationError
 
 from tool_modules.aa_slack.src import tools_style
+
+EXPECTED_EXPORT_SCHEMA: dict[str, Any] = {
+    "additionalProperties": False,
+    "properties": {
+        "months": {"default": 6, "type": "integer"},
+        "include_dms": {"default": True, "type": "boolean"},
+        "include_channels": {"default": True, "type": "boolean"},
+        "include_groups": {"default": True, "type": "boolean"},
+        "include_threads": {"default": True, "type": "boolean"},
+        "output_format": {"default": "jsonl", "type": "string"},
+    },
+    "type": "object",
+}
 
 
 class FakeSlackSession:
@@ -47,25 +63,13 @@ class FakeSlackSession:
         return []
 
 
-def _register_style_tools() -> dict[str, Any]:
-    """Register tools_style tools against a mock server and return name -> fn map."""
-    registered: dict[str, Any] = {}
-
-    def register_tool():
-        def decorator(fn: Any) -> Any:
-            registered[fn.__name__] = fn
-            return fn
-
-        return decorator
-
-    fake_server = MagicMock()
-    fake_server.tool.side_effect = register_tool
-    tools_style.register_tools(fake_server)
-    return registered
+def _extract_text(result: Any) -> str:
+    """Extract concatenated text content from a FastMCP ToolResult."""
+    return "".join(block.text for block in result.content if isinstance(block, TextContent))
 
 
 def _patch_style_env(tmp_path: Path, session: FakeSlackSession | None = None) -> tuple[ExitStack, list[str]]:
-    """Patch STYLE_DIR, sleep, SlackSession, and spy on asyncio.to_thread."""
+    """Patch STYLE_DIR, rate-limit pause, SlackSession, and spy on asyncio.to_thread."""
     calls: list[str] = []
     real_to_thread = tools_style.asyncio.to_thread
 
@@ -75,7 +79,7 @@ def _patch_style_env(tmp_path: Path, session: FakeSlackSession | None = None) ->
 
     stack = ExitStack()
     stack.enter_context(patch.object(tools_style, "STYLE_DIR", tmp_path))
-    stack.enter_context(patch.object(tools_style.asyncio, "sleep", new_callable=AsyncMock))
+    stack.enter_context(patch.object(tools_style, "_pause_for_rate_limit", new_callable=AsyncMock))
     stack.enter_context(patch.object(tools_style.asyncio, "to_thread", side_effect=spy_to_thread))
     if session is not None:
         stack.enter_context(patch.object(tools_style, "_get_slack_session", AsyncMock(return_value=session)))
@@ -83,13 +87,33 @@ def _patch_style_env(tmp_path: Path, session: FakeSlackSession | None = None) ->
 
 
 @pytest.mark.asyncio
+async def test_export_my_messages_schema_matches_main() -> None:
+    """Published FastMCP schema keeps all 6 top-level parameters, types, and defaults from main."""
+    mcp = FastMCP("test-style-schema")
+    tools_style.register_tools(mcp)
+    tool = await mcp.get_tool("slack_export_my_messages")
+    assert tool is not None
+    assert tool.parameters == EXPECTED_EXPORT_SCHEMA
+
+    with pytest.raises(ValidationError):
+        await tool.run({"unknown_param": True})
+
+
+@pytest.mark.asyncio
 async def test_export_my_messages_and_status_use_to_thread(tmp_path: Path) -> None:
     """Exporting messages and checking status should offload all file I/O via asyncio.to_thread."""
-    tools = _register_style_tools()
+    mcp = FastMCP("test-style-run")
+    tools_style.register_tools(mcp)
+    export_tool = await mcp.get_tool("slack_export_my_messages")
+    status_tool = await mcp.get_tool("slack_export_status")
+    assert export_tool is not None and status_tool is not None
+
     stack, calls = _patch_style_env(tmp_path, FakeSlackSession())
     with stack:
-        export_out = await tools["slack_export_my_messages"](months=1, include_channels=False, include_threads=False)
-        status_out = await tools["slack_export_status"]()
+        export_out = _extract_text(
+            await export_tool.run({"months": 1, "include_channels": False, "include_threads": False})
+        )
+        status_out = _extract_text(await status_tool.run({}))
 
     assert "Export complete" in export_out
     assert "_reset_export_files" in calls
@@ -111,17 +135,27 @@ async def test_export_my_messages_and_status_use_to_thread(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 async def test_export_yaml_format_and_cancel(tmp_path: Path) -> None:
-    """ExportOptions(output_format='yaml') writes YAML docs and cancel reports idle when not running."""
-    tools = _register_style_tools()
+    """Top-level include_groups and output_format='yaml' work and cancel reports idle when not running."""
+    mcp = FastMCP("test-style-yaml")
+    tools_style.register_tools(mcp)
+    export_tool = await mcp.get_tool("slack_export_my_messages")
+    cancel_tool = await mcp.get_tool("slack_export_cancel")
+    assert export_tool is not None and cancel_tool is not None
+
     stack, _calls = _patch_style_env(tmp_path, FakeSlackSession())
     with stack:
-        export_out = await tools["slack_export_my_messages"](
-            months=1,
-            include_channels=False,
-            include_threads=False,
-            options=tools_style.ExportOptions(include_groups=False, output_format="yaml"),
+        export_out = _extract_text(
+            await export_tool.run(
+                {
+                    "months": 1,
+                    "include_channels": False,
+                    "include_groups": False,
+                    "include_threads": False,
+                    "output_format": "yaml",
+                }
+            )
         )
-        cancel_out = await tools["slack_export_cancel"]()
+        cancel_out = _extract_text(await cancel_tool.run({}))
 
     assert "Export complete" in export_out
     yaml_text = (tmp_path / "slack_corpus.yaml").read_text(encoding="utf-8")

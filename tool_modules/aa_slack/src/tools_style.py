@@ -7,16 +7,19 @@ Provides MCP tools for exporting Slack messages for style analysis:
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 import yaml
 from fastmcp import FastMCP
+from fastmcp.tools import Tool, ToolResult
+from pydantic import BaseModel, ConfigDict
 
 from server.auto_heal_decorator import auto_heal
 from server.tool_registry import ToolRegistry
@@ -38,24 +41,22 @@ STYLE_DIR = MEMORY_DIR / "style"
 EXPORT_ERRORS: tuple[type[Exception], ...] = (*COMMON_ERRORS, httpx.HTTPError, asyncio.TimeoutError, yaml.YAMLError)
 
 
-@dataclass(frozen=True)
-class ExportOptions:
-    """Additional export options for slack_export_my_messages."""
+class SlackExportInput(BaseModel):
+    """Input schema for the slack_export_my_messages MCP tool."""
 
+    model_config = ConfigDict(extra="forbid")
+
+    months: int = 6
+    include_dms: bool = True
+    include_channels: bool = True
     include_groups: bool = True
+    include_threads: bool = True
     output_format: str = "jsonl"
 
 
-@dataclass(frozen=True)
-class _ExportConfig:
-    """Resolved export parameters for one style-export run."""
-
-    months: int
-    include_dms: bool
-    include_channels: bool
-    include_groups: bool
-    include_threads: bool
-    output_format: str
+def _local_now() -> datetime:
+    """Return the current timezone-aware local datetime."""
+    return datetime.now().astimezone()
 
 
 @dataclass
@@ -63,14 +64,19 @@ class _ExportState:
     """Mutable state for tracking an active Slack style export."""
 
     running: bool = False
-    cancelled: bool = False
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     progress: dict[str, Any] = field(default_factory=dict)
     start_time: str | None = None
+
+    @property
+    def cancelled(self) -> bool:
+        """Whether cancellation has been requested for the active run."""
+        return self.cancel_event.is_set()
 
     def reset_for_run(self) -> None:
         """Initialize state for a new export run."""
         self.running = True
-        self.cancelled = False
+        self.cancel_event = asyncio.Event()
         self.progress = {
             "channels_done": 0,
             "channels_total": 0,
@@ -79,10 +85,16 @@ class _ExportState:
             "errors": [],
             "current_channel": "",
         }
-        self.start_time = datetime.now(tz=timezone.utc).isoformat()
+        self.start_time = _local_now().isoformat()
 
 
 _STATE = _ExportState()
+
+
+async def _pause_for_rate_limit(seconds: float) -> None:
+    """Wait up to seconds between Slack API calls, returning early on cancellation."""
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(_STATE.cancel_event.wait(), timeout=seconds)
 
 
 def _reset_export_files(output_file: Path, context_file: Path) -> None:
@@ -147,7 +159,7 @@ def _get_channel_type(conv: dict[str, Any]) -> str:
     return "public_channel"
 
 
-def _conversations_from_counts(counts: dict[str, Any], cfg: _ExportConfig) -> list[dict[str, Any]]:
+def _conversations_from_counts(counts: dict[str, Any], cfg: SlackExportInput) -> list[dict[str, Any]]:
     """Build conversation entries from Slack's client.counts payload."""
     conversations: list[dict[str, Any]] = []
     buckets = (
@@ -164,7 +176,7 @@ def _conversations_from_counts(counts: dict[str, Any], cfg: _ExportConfig) -> li
     return conversations
 
 
-async def _fetch_conversations(session: SlackSession, cfg: _ExportConfig) -> list[dict[str, Any]]:
+async def _fetch_conversations(session: SlackSession, cfg: SlackExportInput) -> list[dict[str, Any]]:
     """Fetch conversations via client.counts with fallback to standard and web APIs."""
     conv_types: list[str] = []
     if cfg.include_dms:
@@ -229,7 +241,7 @@ async def _fetch_channel_messages(session: SlackSession, channel_id: str, oldest
             break
         channel_messages.extend(older)
         _STATE.progress["messages"] += len(older)
-        await asyncio.sleep(0.5)
+        await _pause_for_rate_limit(0.5)
 
     return channel_messages
 
@@ -334,7 +346,7 @@ async def _fetch_thread_chunks(
                     "has_attachments": bool(reply.get("files") or reply.get("attachments")),
                 }
                 chunks.append(_serialize_record(record, output_format))
-            await asyncio.sleep(0.3)
+            await _pause_for_rate_limit(0.3)
         except EXPORT_ERRORS as exc:
             logger.debug("Could not fetch thread %s: %s", thread_ts, exc)
 
@@ -344,7 +356,7 @@ async def _fetch_thread_chunks(
 async def _export_single_channel(
     session: SlackSession,
     conv: dict[str, Any],
-    context: tuple[str, str, _ExportConfig],
+    context: tuple[str, str, SlackExportInput],
     files: tuple[Path, Path],
 ) -> None:
     """Export one conversation and append its serialized records via asyncio.to_thread."""
@@ -373,11 +385,11 @@ async def _export_channels(
     session: SlackSession,
     conversations: list[dict[str, Any]],
     my_user_id: str,
-    cfg: _ExportConfig,
+    cfg: SlackExportInput,
     files: tuple[Path, Path],
 ) -> None:
     """Export all selected conversations, appending output via asyncio.to_thread."""
-    oldest_ts = str((datetime.now(tz=timezone.utc) - timedelta(days=cfg.months * 30)).timestamp())
+    oldest_ts = str((_local_now() - timedelta(days=cfg.months * 30)).timestamp())
     context = (my_user_id, oldest_ts, cfg)
 
     for conv in conversations:
@@ -385,20 +397,20 @@ async def _export_channels(
             break
         await _export_single_channel(session, conv, context, files)
         _STATE.progress["channels_done"] += 1
-        await asyncio.sleep(0.5)
+        await _pause_for_rate_limit(0.5)
 
 
 def _compute_duration(start_iso: str | None) -> str:
     """Format elapsed duration since start_iso without sub-second precision."""
-    now = datetime.now(tz=timezone.utc)
+    now = _local_now()
     start_time = datetime.fromisoformat(start_iso or now.isoformat())
     return str(now - start_time).split(".", maxsplit=1)[0]
 
 
-def _build_export_metadata(cfg: _ExportConfig, user_id: str, duration_str: str) -> dict[str, Any]:
+def _build_export_metadata(cfg: SlackExportInput, user_id: str, duration_str: str) -> dict[str, Any]:
     """Build export metadata payload for export_metadata.json."""
     return {
-        "export_date": datetime.now(tz=timezone.utc).isoformat(),
+        "export_date": _local_now().isoformat(),
         "months_exported": cfg.months,
         "total_messages_scanned": _STATE.progress["messages"],
         "my_messages_exported": _STATE.progress["my_messages"],
@@ -433,7 +445,8 @@ def _format_export_complete(duration_str: str, paths: tuple[Path, Path, Path]) -
     )
 
 
-async def _run_style_export(cfg: _ExportConfig) -> str:
+@auto_heal()
+async def _run_style_export(cfg: SlackExportInput) -> str:
     """Execute a full Slack style export and write corpus, context, and metadata files."""
     if _STATE.running:
         progress = _STATE.progress
@@ -496,8 +509,9 @@ async def _slack_export_status() -> str:
         return "No export in progress and no previous export found."
 
     progress = _STATE.progress
-    start_time = datetime.fromisoformat(_STATE.start_time or datetime.now(tz=timezone.utc).isoformat())
-    elapsed = datetime.now(tz=timezone.utc) - start_time
+    now = _local_now()
+    start_time = datetime.fromisoformat(_STATE.start_time or now.isoformat())
+    elapsed = now - start_time
     elapsed_str = str(elapsed).split(".", maxsplit=1)[0]
 
     channels_done = progress.get("channels_done", 0)
@@ -528,7 +542,7 @@ async def _slack_export_cancel() -> str:
     if not _STATE.running:
         return "No export in progress to cancel."
 
-    _STATE.cancelled = True
+    _STATE.cancel_event.set()
     return (
         "🛑 Export cancellation requested.\n"
         "The export will stop after the current channel completes.\n"
@@ -536,32 +550,46 @@ async def _slack_export_cancel() -> str:
     )
 
 
+def _export_input_schema() -> dict[str, Any]:
+    """Build the FastMCP JSON Schema matching SlackExportInput's top-level parameters."""
+    schema = SlackExportInput.model_json_schema()
+    schema.pop("title", None)
+    schema.pop("description", None)
+    for prop in schema.get("properties", {}).values():
+        if isinstance(prop, dict):
+            prop.pop("title", None)
+    return schema
+
+
+class SlackExportTool(Tool):
+    """FastMCP Tool for slack_export_my_messages backed by SlackExportInput."""
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        """Validate top-level MCP arguments and execute the style export."""
+        cfg = SlackExportInput.model_validate(arguments)
+        return ToolResult(content=await _run_style_export(cfg))
+
+    def enable(self) -> None:
+        """Delegate to FastMCPComponent.enable (removed in FastMCP 3.0)."""
+        raise NotImplementedError(f"Use server.enable(keys=['{self.key}']) instead.")
+
+    def disable(self) -> None:
+        """Delegate to FastMCPComponent.disable (removed in FastMCP 3.0)."""
+        raise NotImplementedError(f"Use server.disable(keys=['{self.key}']) instead.")
+
+
 def register_tools(server: FastMCP) -> int:
     """Register Slack style export tools with the MCP server."""
     registry = ToolRegistry(server)
     mcp = server
 
-    @mcp.tool()
-    @auto_heal()
-    async def slack_export_my_messages(
-        months: int = 6,
-        include_dms: bool = True,
-        include_channels: bool = True,
-        include_threads: bool = True,
-        options: ExportOptions | None = None,
-    ) -> str:
-        """Export your Slack messages for style analysis and persona training."""
-        resolved = options or ExportOptions()
-        return await _run_style_export(
-            _ExportConfig(
-                months=months,
-                include_dms=include_dms,
-                include_channels=include_channels,
-                include_groups=resolved.include_groups,
-                include_threads=include_threads,
-                output_format=resolved.output_format,
-            )
+    mcp.add_tool(
+        SlackExportTool(
+            name="slack_export_my_messages",
+            description="Export your Slack messages for style analysis and persona training.",
+            parameters=_export_input_schema(),
         )
+    )
 
     @mcp.tool()
     @auto_heal()
