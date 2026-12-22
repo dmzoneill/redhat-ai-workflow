@@ -88,39 +88,32 @@ async def test_run_command_uses_async_subprocess_and_strips_venv(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """_run_command uses asyncio.create_subprocess_exec (S7487) and strips virtualenv env vars."""
+    """_run_command delegates to server.utils.run_cmd_full (S7487) with PIPENV_IGNORE_VIRTUALENVS."""
     captured: dict[str, Any] = {}
-    fake_proc = SimpleNamespace(
-        returncode=0,
-        communicate=AsyncMock(return_value=(b"hello stdout\n", b"")),
-        kill=MagicMock(),
-        wait=AsyncMock(return_value=0),
-    )
 
-    async def _fake_exec(
-        *cmd: str,
-        stdout: Any = None,
-        stderr: Any = None,
+    async def _fake_run_cmd_full(
+        cmd: list[str],
         cwd: str | None = None,
         env: dict[str, str] | None = None,
-    ) -> Any:
-        del stdout, stderr
-        captured["cmd"] = cmd
-        captured["env"] = env
+        timeout: int = 60,
+        use_shell: bool = False,
+    ) -> tuple[bool, str, str]:
+        captured["cmd"] = tuple(cmd)
         captured["cwd"] = cwd
-        return fake_proc
+        captured["env"] = env
+        captured["timeout"] = timeout
+        captured["use_shell"] = use_shell
+        return True, "hello stdout\n", ""
 
-    monkeypatch.setenv("VIRTUAL_ENV", "/fake/venv")
-    monkeypatch.setenv("PIPENV_ACTIVE", "1")
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(claude_agent_executor, "RUN_CMD_FULL", _fake_run_cmd_full)
 
     executor = claude_agent_executor.ToolExecutor(tmp_path)
     out = await executor.execute("jira_view", {"issue_key": "AAP-123"})
 
     assert out == "hello stdout"
-    assert captured["cmd"] == ("rh-issue", "view", "AAP-123")
-    assert "VIRTUAL_ENV" not in captured["env"]
-    assert "PIPENV_ACTIVE" not in captured["env"]
+    assert captured["cmd"] == (executor.rh_issue, "view", "AAP-123")
+    assert captured["timeout"] == 60
+    assert captured["use_shell"] is False
     assert captured["env"]["PIPENV_IGNORE_VIRTUALENVS"] == "1"
 
 
@@ -129,35 +122,23 @@ async def test_run_command_handles_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """_run_command kills the subprocess and returns a timeout message on TimeoutError."""
-    killed = {"value": False}
+    """_run_command returns a friendly timeout message when run_cmd_full reports timeout."""
 
-    def _mark_killed() -> None:
-        killed["value"] = True
-
-    slow_proc = SimpleNamespace(
-        returncode=None,
-        communicate=AsyncMock(side_effect=TimeoutError),
-        kill=_mark_killed,
-        wait=AsyncMock(return_value=-9),
-    )
-
-    async def _fake_exec(
-        *_cmd: str,
-        stdout: Any = None,
-        stderr: Any = None,
+    async def _fake_timeout(
+        cmd: list[str],
         cwd: str | None = None,
         env: dict[str, str] | None = None,
-    ) -> Any:
-        del stdout, stderr, cwd, env
-        return slow_proc
+        timeout: int = 60,
+        use_shell: bool = False,
+    ) -> tuple[bool, str, str]:
+        del cmd, cwd, env, timeout, use_shell
+        return False, "", "Command timed out after 60s"
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(claude_agent_executor, "RUN_CMD_FULL", _fake_timeout)
 
     executor = claude_agent_executor.ToolExecutor(tmp_path)
     out = await executor.execute("jira_view", {"issue_key": "AAP-123"})
     assert "timed out" in out.lower()
-    assert killed["value"] is True
 
 
 @pytest.mark.asyncio

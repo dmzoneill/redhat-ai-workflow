@@ -67,6 +67,13 @@ except ImportError:
     HOOKS_AVAILABLE = False
 
 try:
+    from server.utils import run_cmd_full as _imported_run_cmd_full
+
+    RUN_CMD_FULL: Any = _imported_run_cmd_full
+except ImportError:
+    RUN_CMD_FULL = None
+
+try:
     import server.debuggable as _debuggable_mod
 
     _CHECK_FN = getattr(_debuggable_mod, "_check_known_issues_sync", None)
@@ -257,71 +264,29 @@ class ToolExecutor:
             f"📚 **After fixing:** `learn_tool_fix('{tool_name}', '<pattern>', '<cause>', '<fix>')`"
         )
 
-    @staticmethod
-    async def _spawn_allowed_command(
-        executable: str,
-        args: list[str],
-        cwd: str,
-        run_env: dict[str, str],
-    ) -> asyncio.subprocess.Process:
-        """Spawn an allow-listed CLI binary asynchronously using static executable names."""
-        binary = Path(executable).name
-        pipe = asyncio.subprocess.PIPE
-        if binary == "git":
-            return await asyncio.create_subprocess_exec("git", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env)
-        if binary == "glab":
-            return await asyncio.create_subprocess_exec("glab", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env)
-        if binary == "kubectl":
-            return await asyncio.create_subprocess_exec(
-                "kubectl", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env
-            )
-        if binary == "bonfire":
-            return await asyncio.create_subprocess_exec(
-                "bonfire", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env
-            )
-        if binary == "skopeo":
-            return await asyncio.create_subprocess_exec("skopeo", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env)
-        if binary == "rh-issue":
-            return await asyncio.create_subprocess_exec(
-                "rh-issue", *args, stdout=pipe, stderr=pipe, cwd=cwd, env=run_env
-            )
-        raise ValueError(f"Unsupported command executable: {binary}")
-
     async def _run_command(
         self,
         cmd: list[str],
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> str:
-        """Run an allow-listed CLI command asynchronously and return combined output."""
-        if not cmd:
+        """Run a CLI command asynchronously via server.utils.run_cmd_full and return combined output."""
+        if not cmd or RUN_CMD_FULL is None:
             return "Unable to execute that command right now."
         try:
-            run_env = os.environ.copy()
-            if env:
-                run_env.update(env)
-
-            # Clear virtualenv variables so pipenv commands (like rh-issue) use their own venv
-            for var in ("VIRTUAL_ENV", "PIPENV_ACTIVE", "PYTHONHOME"):
-                run_env.pop(var, None)
+            run_env = dict(env or {})
             run_env["PIPENV_IGNORE_VIRTUALENVS"] = "1"
 
-            proc = await self._spawn_allowed_command(
-                cmd[0],
-                cmd[1:],
-                cwd or str(self.project_root),
-                run_env,
+            success, output, stderr_text = await RUN_CMD_FULL(
+                cmd,
+                cwd=cwd or str(self.project_root),
+                env=run_env,
+                timeout=60,
+                use_shell=False,
             )
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=60)
-            except TimeoutError:
-                proc.kill()
-                await proc.wait()
+            if not success and "timed out" in stderr_text.lower():
                 return "The command timed out. Please try a simpler request."
-
-            output = stdout_bytes.decode("utf-8", errors="replace")
-            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-            if proc.returncode != 0 and stderr_text:
+            if not success and stderr_text:
                 output += f"\nError: {stderr_text}"
             return output.strip() or "(no output)"
         except (OSError, ValueError, RuntimeError):
