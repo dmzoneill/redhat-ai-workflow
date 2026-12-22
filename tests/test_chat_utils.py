@@ -43,8 +43,7 @@ def _run_chat_utils_probe(tmp_path: Path, script_body: str) -> dict[str, object]
 
     runner = stage_dir / "runner.ts"
     runner.write_text(
-        'import { resolveSqlite3Path, handleExternalChatCommand } from "./chatUtils.ts";\n'
-        + script_body,
+        'import { resolveSqlite3Path, handleExternalChatCommand } from "./chatUtils.ts";\n' + script_body,
         encoding="utf-8",
     )
 
