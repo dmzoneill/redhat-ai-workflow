@@ -53,6 +53,32 @@ class SlackExportInput(BaseModel):
     include_threads: bool = True
     output_format: str = "jsonl"
 
+    def has_selected_types(self) -> bool:
+        """Return True if at least one Slack conversation type is enabled."""
+        return self.include_dms or self.include_groups or self.include_channels
+
+    def conversation_types(self) -> list[str]:
+        """Return the Slack API conversation type names enabled for this export."""
+        conv_types: list[str] = []
+        if self.include_dms:
+            conv_types.append("im")
+        if self.include_groups:
+            conv_types.append("mpim")
+        if self.include_channels:
+            conv_types.extend(["public_channel", "private_channel"])
+        return conv_types
+
+    @classmethod
+    def to_json_schema(cls) -> dict[str, Any]:
+        """Build the FastMCP JSON Schema matching the top-level tool parameters."""
+        schema = cls.model_json_schema()
+        schema.pop("title", None)
+        schema.pop("description", None)
+        for prop in schema.get("properties", {}).values():
+            if isinstance(prop, dict):
+                prop.pop("title", None)
+        return schema
+
 
 def _local_now() -> datetime:
     """Return the current timezone-aware local datetime."""
@@ -178,13 +204,7 @@ def _conversations_from_counts(counts: dict[str, Any], cfg: SlackExportInput) ->
 
 async def _fetch_conversations(session: SlackSession, cfg: SlackExportInput) -> list[dict[str, Any]]:
     """Fetch conversations via client.counts with fallback to standard and web APIs."""
-    conv_types: list[str] = []
-    if cfg.include_dms:
-        conv_types.append("im")
-    if cfg.include_groups:
-        conv_types.append("mpim")
-    if cfg.include_channels:
-        conv_types.extend(["public_channel", "private_channel"])
+    conv_types = cfg.conversation_types()
 
     conversations: list[dict[str, Any]] = []
     try:
@@ -458,7 +478,7 @@ async def _run_style_export(cfg: SlackExportInput) -> str:
             "Use `slack_export_status` for detailed progress or `slack_export_cancel` to stop."
         )
 
-    if not (cfg.include_dms or cfg.include_groups or cfg.include_channels):
+    if not cfg.has_selected_types():
         return "❌ No conversation types selected. Enable at least one of: DMs, channels, groups."
 
     _STATE.reset_for_run()
@@ -550,17 +570,6 @@ async def _slack_export_cancel() -> str:
     )
 
 
-def _export_input_schema() -> dict[str, Any]:
-    """Build the FastMCP JSON Schema matching SlackExportInput's top-level parameters."""
-    schema = SlackExportInput.model_json_schema()
-    schema.pop("title", None)
-    schema.pop("description", None)
-    for prop in schema.get("properties", {}).values():
-        if isinstance(prop, dict):
-            prop.pop("title", None)
-    return schema
-
-
 class SlackExportTool(Tool):
     """FastMCP Tool for slack_export_my_messages backed by SlackExportInput."""
 
@@ -587,7 +596,7 @@ def register_tools(server: FastMCP) -> int:
         SlackExportTool(
             name="slack_export_my_messages",
             description="Export your Slack messages for style analysis and persona training.",
-            parameters=_export_input_schema(),
+            parameters=SlackExportInput.to_json_schema(),
         )
     )
 
