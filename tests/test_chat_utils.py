@@ -43,7 +43,7 @@ def _run_chat_utils_probe(tmp_path: Path, script_body: str) -> dict[str, object]
 
     runner = stage_dir / "runner.ts"
     runner.write_text(
-        'import { getYdotoolSocketPath, resolveSqlite3Path, handleExternalChatCommand } from "./chatUtils.ts";\n'
+        'import { resolveSqlite3Path, handleExternalChatCommand } from "./chatUtils.ts";\n'
         + script_body,
         encoding="utf-8",
     )
@@ -59,23 +59,6 @@ def _run_chat_utils_probe(tmp_path: Path, script_body: str) -> dict[str, object]
     parsed = json.loads(proc.stdout.strip())
     assert isinstance(parsed, dict)
     return parsed
-
-
-def test_ydotool_socket_path_resolution(tmp_path: Path) -> None:
-    """Verify getYdotoolSocketPath honours YDOTOOL_SOCKET, existing XDG socket, else /tmp fallback."""
-    result = _run_chat_utils_probe(
-        tmp_path,
-        "const explicit = getYdotoolSocketPath({ YDOTOOL_SOCKET: '/run/user/1000/custom.sock' }, () => false);\n"
-        "const xdgPresent = getYdotoolSocketPath("
-        "{ XDG_RUNTIME_DIR: '/run/user/1000' }, (p: string) => p === '/run/user/1000/.ydotool_socket');\n"
-        "const xdgMissing = getYdotoolSocketPath({ XDG_RUNTIME_DIR: '/run/user/1000' }, () => false);\n"
-        "const unset = getYdotoolSocketPath({}, () => false);\n"
-        "console.log(JSON.stringify({ explicit, xdgPresent, xdgMissing, unset }));\n",
-    )
-    assert result["explicit"] == "/run/user/1000/custom.sock"
-    assert result["xdgPresent"] == "/run/user/1000/.ydotool_socket"
-    assert result["xdgMissing"] == "/tmp/.ydotool_socket"
-    assert result["unset"] == "/tmp/.ydotool_socket"
 
 
 def test_resolve_sqlite3_path_returns_absolute_candidate(tmp_path: Path) -> None:

@@ -77,26 +77,6 @@ const SQLITE3_CANDIDATES = [
   "/bin/sqlite3",
 ] as const;
 
-export function getYdotoolSocketPath(
-  env: NodeJS.ProcessEnv = process.env,
-  existsFn: (filePath: string) => boolean = fs.existsSync,
-): string {
-  if (env.YDOTOOL_SOCKET) {
-    return env.YDOTOOL_SOCKET;
-  }
-  if (env.XDG_RUNTIME_DIR) {
-    let runtimeDir = env.XDG_RUNTIME_DIR;
-    while (runtimeDir.endsWith("/")) {
-      runtimeDir = runtimeDir.slice(0, -1);
-    }
-    const runtimeSocket = `${runtimeDir}/.ydotool_socket`;
-    if (existsFn(runtimeSocket)) {
-      return runtimeSocket;
-    }
-  }
-  return "/tmp/.ydotool_socket";
-}
-
 export function resolveSqlite3Path(
   existsFn: (filePath: string) => boolean = fs.existsSync,
 ): string {
@@ -112,7 +92,7 @@ export function resolveSqlite3Path(
 // ydotool Key Sending (Wayland compatible)
 // ============================================================================
 
-const YDOTOOL_ENV = { ...process.env, YDOTOOL_SOCKET: getYdotoolSocketPath() };
+const YDOTOOL_ENV = { ...process.env, YDOTOOL_SOCKET: "/tmp/.ydotool_socket" };
 
 // Key codes for ydotool (from /usr/include/linux/input-event-codes.h)
 const KEY_CODES = {
