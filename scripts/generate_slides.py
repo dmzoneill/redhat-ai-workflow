@@ -184,16 +184,6 @@ ACCENT_COLOR = RGBColor(139, 92, 246)  # Purple-500
 TEXT_COLOR = RGBColor(31, 41, 55)  # Gray-800
 
 
-def resolve_workspace_path(path: Path, base_dir: Path | None = None) -> Path:
-    """Resolve a CLI path and verify it stays inside base_dir (defaults to cwd)."""
-    allowed_root = (base_dir or Path.cwd()).resolve()
-    candidate = path if path.is_absolute() else (allowed_root / path)
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(allowed_root):
-        raise ValueError(f"Path {path} must reside within {allowed_root}")
-    return resolved
-
-
 def _add_section_slide(prs: PptxPresentation, slide_data: Slide) -> None:
     """Render a section divider slide."""
     slide = prs.slides.add_slide(prs.slide_layouts[6])
@@ -325,12 +315,14 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    input_path = resolve_workspace_path(args.input_file)
-    if not input_path.exists():
+    input_path = args.input_file.expanduser().resolve()
+    if not input_path.is_file():
         print(f"❌ Error: Input file not found: {input_path}")
         return 1
 
-    output_path = resolve_workspace_path(args.output if args.output is not None else input_path.with_suffix(".pptx"))
+    raw_output = args.output if args.output is not None else input_path.with_suffix(".pptx")
+    output_path = raw_output.expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     md_content = input_path.read_text(encoding="utf-8")
 
