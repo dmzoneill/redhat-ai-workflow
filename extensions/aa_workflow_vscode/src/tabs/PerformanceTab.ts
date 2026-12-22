@@ -2387,9 +2387,7 @@ export class PerformanceTab extends BaseTab {
         const issueKey = asString(message.key);
         if (issueKey) {
           // Open Jira issue in browser
-          const baseUrl = issueKey.startsWith("ANSTRAT-")
-            ? "https://issues.redhat.com/browse/"
-            : "https://issues.redhat.com/browse/";
+          const baseUrl = "https://issues.redhat.com/browse/";
           vscode.env.openExternal(vscode.Uri.parse(`${baseUrl}${issueKey}`));
         }
         break;
