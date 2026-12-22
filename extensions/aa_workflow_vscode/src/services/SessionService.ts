@@ -7,7 +7,7 @@
 
 import * as vscode from "vscode";
 import { dbus } from "../dbusClient";
-import { StateStore } from "../state";
+import { StateStore } from "../state/index";
 import { MessageBus } from "./MessageBus";
 import { NotificationService } from "./NotificationService";
 import { createLogger } from "../logger";
@@ -30,7 +30,7 @@ export interface SessionSearchResult {
   project?: string;
   workspace_uri?: string;
   name_match?: boolean;
-  content_matches?: any[];
+  content_matches?: unknown[];
   match_count?: number;
   last_updated?: string;
 }
@@ -75,6 +75,30 @@ export interface MeetingReference {
   matches: number;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isSessionState(value: unknown): value is SessionState {
+  return (
+    isRecord(value) &&
+    isRecord(value.workspaces) &&
+    typeof value.workspace_count === "number"
+  );
+}
+
+function isSessionSearchResult(value: unknown): value is SessionSearchResult {
+  return (
+    isRecord(value) &&
+    typeof value.session_id === "string" &&
+    typeof value.name === "string"
+  );
+}
+
 // ============================================================================
 // SessionService Class
 // ============================================================================
@@ -101,15 +125,14 @@ export class SessionService {
     try {
       const result = await dbus.session_getState();
 
-      if (result.success && result.data) {
-        const data = result.data as any;
+      if (result.success && isRecord(result.data)) {
         // Handle both direct state and wrapped {success, state} format
-        const state = data.state || data;
-        return state as SessionState;
+        const candidate = result.data.state ?? result.data;
+        return isSessionState(candidate) ? candidate : null;
       }
       return null;
-    } catch (e: any) {
-      logger.error(`Session D-Bus error: ${e.message}`);
+    } catch (e: unknown) {
+      logger.error(`Session D-Bus error: ${errorMessage(e)}`);
       return null;
     }
   }
@@ -121,7 +144,10 @@ export class SessionService {
   /**
    * Search sessions via D-Bus
    */
-  async searchSessions(query: string, limit: number = 20): Promise<SessionSearchResult[]> {
+  async searchSessions(
+    query: string,
+    limit: number = 20,
+  ): Promise<SessionSearchResult[]> {
     if (!query || query.trim().length === 0) {
       this.messages.publish("searchResults", {
         results: [],
@@ -135,15 +161,26 @@ export class SessionService {
       const result = await dbus.session_searchChats(query, limit);
 
       if (result.success && result.data) {
-        const data = result.data as any;
-        const searchResult = typeof data === "string" ? JSON.parse(data) : data;
-        const results = searchResult.results || [];
+        const raw: unknown =
+          typeof result.data === "string"
+            ? JSON.parse(result.data)
+            : result.data;
+        const searchResult = isRecord(raw) ? raw : {};
+        const results = Array.isArray(searchResult.results)
+          ? searchResult.results.filter(isSessionSearchResult)
+          : [];
+        const totalFound =
+          typeof searchResult.total_found === "number"
+            ? searchResult.total_found
+            : 0;
+        const searchError =
+          typeof searchResult.error === "string" ? searchResult.error : null;
 
         this.messages.publish("searchResults", {
           results,
           query,
-          totalFound: searchResult.total_found || 0,
-          error: searchResult.error || null,
+          totalFound,
+          error: searchError,
         });
 
         return results;
@@ -156,12 +193,13 @@ export class SessionService {
         });
         return [];
       }
-    } catch (e: any) {
-      logger.error(`Search via D-Bus failed: ${e.message}`);
+    } catch (e: unknown) {
+      const msg = errorMessage(e);
+      logger.error(`Search via D-Bus failed: ${msg}`);
       this.messages.publish("searchResults", {
         results: [],
         query,
-        error: e.message,
+        error: msg,
       });
       return [];
     }
@@ -172,7 +210,7 @@ export class SessionService {
    */
   searchSessionsLocal(
     query: string,
-    workspaceState: Record<string, WorkspaceState>
+    workspaceState: Record<string, WorkspaceState>,
   ): SessionSearchResult[] {
     const queryLower = query.toLowerCase();
     const results: SessionSearchResult[] = [];
@@ -223,11 +261,13 @@ export class SessionService {
     try {
       await vscode.env.clipboard.writeText(sessionId);
       this.notifications.info(
-        `Session ID copied: ${sessionId}. Search for this in your Cursor chat history to find the session.`
+        `Session ID copied: ${sessionId}. Search for this in your Cursor chat history to find the session.`,
       );
       return true;
-    } catch (e: any) {
-      this.notifications.error(`Failed to copy session ID: ${e.message}`);
+    } catch (e: unknown) {
+      void this.notifications.error(
+        `Failed to copy session ID: ${errorMessage(e)}`,
+      );
       return false;
     }
   }
@@ -235,18 +275,27 @@ export class SessionService {
   /**
    * Open a chat session in Cursor
    */
-  async openChatSession(sessionId: string, sessionName?: string): Promise<boolean> {
+  async openChatSession(
+    sessionId: string,
+    sessionName?: string,
+  ): Promise<boolean> {
     try {
       // Import chat utilities dynamically
-      const { getChatNameById, sendEnter, sleep } = await import("../chatUtils");
+      const { getChatNameById, sendEnter, sleep } =
+        await import("../chatUtils");
 
       // Get chat name from database
       const chatName = getChatNameById(sessionId) || sessionName;
-      logger.log(`Opening chat - sessionId: ${sessionId}, chatName: ${chatName}`);
+      logger.log(
+        `Opening chat - sessionId: ${sessionId}, chatName: ${chatName}`,
+      );
 
       // Open Quick Open with the chat name
       const searchQuery = chatName ? `chat:${chatName}` : "chat:";
-      await vscode.commands.executeCommand("workbench.action.quickOpen", searchQuery);
+      await vscode.commands.executeCommand(
+        "workbench.action.quickOpen",
+        searchQuery,
+      );
 
       // Wait for Quick Open to populate results
       await sleep(500);
@@ -258,9 +307,9 @@ export class SessionService {
       }
 
       return true;
-    } catch (e: any) {
+    } catch (e: unknown) {
       logger.error("openChatSession error", e);
-      this.notifications.error(`Failed to open chat: ${e.message}`);
+      void this.notifications.error(`Failed to open chat: ${errorMessage(e)}`);
       return false;
     }
   }
@@ -272,10 +321,13 @@ export class SessionService {
     try {
       // This would query the meeting daemon for meetings where this session's issues were discussed
       // For now, return empty - this needs to be implemented in the meet daemon
-      this.notifications.info("Meeting notes feature coming soon");
+      logger.log(`Meeting notes requested for session: ${sessionId}`);
+      await this.notifications.info("Meeting notes feature coming soon");
       return [];
-    } catch (e: any) {
-      this.notifications.error(`Failed to load meeting notes: ${e.message}`);
+    } catch (e: unknown) {
+      void this.notifications.error(
+        `Failed to load meeting notes: ${errorMessage(e)}`,
+      );
       return [];
     }
   }
