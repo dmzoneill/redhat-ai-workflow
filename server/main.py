@@ -26,15 +26,34 @@ import sys
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import yaml
 from fastmcp import FastMCP
 
+from server import debuggable, persona_loader, state_manager, utils, websocket_server, workspace_state
+from tool_modules.aa_workflow.src import notification_engine, poll_engine
 from tool_modules.common.errors import COMMON_ERRORS
 
 # Import shared path resolution utilities
 from .tool_paths import PROJECT_DIR, TOOL_MODULES_DIR, get_tools_file_path
+
+_scheduler_mod: Any = None
+try:
+    from tool_modules.aa_workflow.src import scheduler as _imported_scheduler
+
+    _scheduler_mod = _imported_scheduler
+except ImportError:
+    pass
+
+_mem_mod: Any = None
+try:
+    from services import memory_abstraction as _imported_mem
+
+    _mem_mod = _imported_mem
+except ImportError:
+    pass
+
 
 SERVER_ERRORS: tuple[type[Exception], ...] = (*COMMON_ERRORS, ImportError, yaml.YAMLError)
 
@@ -44,8 +63,7 @@ def get_available_modules() -> set[str]:
 
     Uses the same discovery logic as persona_loader to ensure consistency.
     """
-    persona_loader = importlib.import_module("server.persona_loader")
-    return cast(set[str], persona_loader.get_available_modules())
+    return persona_loader.get_available_modules()
 
 
 def is_valid_module(module_name: str) -> bool:
@@ -62,7 +80,8 @@ def load_agent_config(agent_name: str) -> list[str] | None:
     try:
         with open(agent_file, encoding="utf-8") as handle:
             config = yaml.safe_load(handle)
-        return cast(list[str], config.get("tools", []))
+        raw_tools = config.get("tools", [])
+        return [str(t) for t in raw_tools] if isinstance(raw_tools, list) else []
     except (yaml.YAMLError, OSError):
         return None
 
@@ -149,7 +168,6 @@ def _load_single_tool_module(tool_name: str, server: FastMCP, tools_before: set[
 
 def _register_debug_for_module(server: FastMCP, tool_name: str) -> None:
     """Register debug tools for a single loaded module."""
-    debuggable = importlib.import_module("server.debuggable")
     tools_file = get_tools_file_path(tool_name)
     if not tools_file.exists():
         return
@@ -163,7 +181,6 @@ def _register_debug_for_module(server: FastMCP, tool_name: str) -> None:
 def _setup_debug_tools(server: FastMCP, loaded_modules: list[str], logger: logging.Logger) -> None:
     """Register debug_tool and wrap all loaded tools with auto-fix hints."""
     try:
-        debuggable = importlib.import_module("server.debuggable")
         debuggable.register_debug_tool(server)
         for tool_name in loaded_modules:
             _register_debug_for_module(server, tool_name)
@@ -181,7 +198,6 @@ def _setup_persona_loader(
 ) -> None:
     """Initialize dynamic persona loader with the loaded tool-to-module mapping."""
     try:
-        persona_loader = importlib.import_module("server.persona_loader")
         loader = persona_loader.init_loader(server)
         loader.loaded_modules = set(loaded_modules)
         tool_map = tool_to_module.copy()
@@ -198,7 +214,6 @@ def _setup_persona_loader(
 def _restore_workspace_sessions(logger: logging.Logger) -> None:
     """Restore workspace sessions from disk across server restarts."""
     try:
-        workspace_state = importlib.import_module("server.workspace_state")
         restored = workspace_state.WorkspaceRegistry.restore_if_empty()
         if restored > 0:
             logger.info("Restored %d session(s) from previous server run", restored)
@@ -274,24 +289,21 @@ async def init_scheduler(server: FastMCP) -> bool:
     _write_scheduler_log("init_scheduler called", logger)
 
     try:
-        notif_mod = importlib.import_module("tool_modules.aa_workflow.src.notification_engine")
-        poll_mod = importlib.import_module("tool_modules.aa_workflow.src.poll_engine")
-        sched_mod = importlib.import_module("tool_modules.aa_workflow.src.scheduler")
-        state_mod = importlib.import_module("server.state_manager")
-        utils_mod = importlib.import_module("server.utils")
+        if _scheduler_mod is None:
+            raise ImportError("apscheduler / scheduler module is not available")
 
-        config = utils_mod.load_config()
+        config = utils.load_config()
         schedules_config = config.get("schedules", {})
 
-        scheduler_enabled = state_mod.state.is_service_enabled("scheduler")
+        scheduler_enabled = state_manager.state.is_service_enabled("scheduler")
         if not scheduler_enabled:
             logger.info("Scheduler disabled (will start config watcher only)")
 
-        notif_mod.init_notification_engine(server=server, config=config)
+        notification_engine.init_notification_engine(server=server, config=config)
 
-        scheduler = sched_mod.init_scheduler(
+        scheduler = _scheduler_mod.init_scheduler(
             server=server,
-            notification_callback=notif_mod.send_notification,
+            notification_callback=notification_engine.send_notification,
         )
 
         async def poll_job_callback(
@@ -307,20 +319,20 @@ async def init_scheduler(server: FastMCP) -> bool:
                 notify=notify,
             )
 
-        poll_engine = poll_mod.init_poll_engine(server=server, job_callback=poll_job_callback)
+        active_poll = poll_engine.init_poll_engine(server=server, job_callback=poll_job_callback)
 
         if scheduler_enabled:
-            poll_engine.configure(
+            active_poll.configure(
                 poll_sources=schedules_config.get("poll_sources", {}),
                 poll_jobs=scheduler.config.get_poll_jobs(),
             )
 
         _write_scheduler_log("Calling start_scheduler(add_cron_jobs=False)", logger)
-        await sched_mod.start_scheduler(add_cron_jobs=False)
+        await _scheduler_mod.start_scheduler(add_cron_jobs=False)
         _write_scheduler_log("start_scheduler() completed", logger)
 
         if scheduler_enabled:
-            await poll_engine.start()
+            await active_poll.start()
             logger.info("Scheduler subsystem initialized and started")
             _write_scheduler_log("Scheduler subsystem initialized and started", logger)
         else:
@@ -346,14 +358,12 @@ async def stop_scheduler() -> None:
     logger = logging.getLogger(__name__)
 
     try:
-        poll_mod = importlib.import_module("tool_modules.aa_workflow.src.poll_engine")
-        sched_mod = importlib.import_module("tool_modules.aa_workflow.src.scheduler")
+        if _scheduler_mod is not None:
+            await _scheduler_mod.stop_scheduler()
 
-        await sched_mod.stop_scheduler()
-
-        poll_engine = poll_mod.get_poll_engine()
-        if poll_engine:
-            await poll_engine.stop()
+        active_poll = poll_engine.get_poll_engine()
+        if active_poll:
+            await active_poll.stop()
 
         logger.info("Scheduler subsystem stopped")
     except SERVER_ERRORS as exc:
@@ -371,34 +381,31 @@ async def run_mcp_server(server: FastMCP, enable_scheduler: bool = True) -> None
 
     ws_server = None
     try:
-        ws_mod = importlib.import_module("server.websocket_server")
-        ws_server = await ws_mod.start_websocket_server()
+        ws_server = await websocket_server.start_websocket_server()
         logger.info("WebSocket server started for real-time updates")
     except ImportError:
         logger.debug("WebSocket server not available (websockets package not installed)")
     except COMMON_ERRORS as exc:
         logger.warning("Failed to start WebSocket server: %s", exc)
 
-    try:
-        mem_mod = importlib.import_module("services.memory_abstraction")
-        adapters = mem_mod.discover_and_load_all_adapters()
-        logger.info("Discovered %d memory adapters: %s", len(adapters), list(adapters.keys()))
-        memory = mem_mod.MemoryInterface(adapters=adapters, websocket_server=ws_server)
-        mem_mod.set_memory_interface(memory)
-        cast(Any, server).memory = memory
-        logger.info("Memory abstraction layer initialized")
-    except ImportError as exc:
-        logger.debug("Memory abstraction not available: %s", exc)
-    except COMMON_ERRORS as exc:
-        logger.warning("Failed to initialize memory abstraction: %s", exc)
+    if _mem_mod is None:
+        logger.debug("Memory abstraction not available")
+    else:
+        try:
+            adapters = _mem_mod.discover_and_load_all_adapters()
+            logger.info("Discovered %d memory adapters: %s", len(adapters), list(adapters.keys()))
+            memory = _mem_mod.MemoryInterface(adapters=adapters, websocket_server=ws_server)
+            _mem_mod.set_memory_interface(memory)
+            logger.info("Memory abstraction layer initialized")
+        except COMMON_ERRORS as exc:
+            logger.warning("Failed to initialize memory abstraction: %s", exc)
 
     try:
         await server.run_stdio_async()
     finally:
         if ws_server:
             try:
-                ws_mod = importlib.import_module("server.websocket_server")
-                await ws_mod.stop_websocket_server()
+                await websocket_server.stop_websocket_server()
                 logger.info("WebSocket server stopped")
             except SERVER_ERRORS as exc:
                 logger.warning("Error stopping WebSocket server: %s", exc)
@@ -478,8 +485,7 @@ Examples:
         tools = [t.strip() for t in args.tools.split(",") if t.strip()]
         server_name = args.name or "aa_workflow"
     else:
-        utils_mod = importlib.import_module("server.utils")
-        cfg = utils_mod.load_config()
+        cfg = utils.load_config()
         default_agent = cfg.get("agent", {}).get("default_persona", "researcher")
         tools = load_agent_config(default_agent)
         if tools is None:
