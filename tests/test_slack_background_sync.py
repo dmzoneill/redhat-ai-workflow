@@ -441,3 +441,21 @@ def test_singleton_accessors(sync):
 def test_sync_errors_add_http_database_and_timeout_failures_to_the_common_ones():
     """The sync recovers from the common failures plus HTTP, SQLite and timeout errors."""
     assert set(bs.SYNC_ERRORS) == {*COMMON_ERRORS, httpx.HTTPError, sqlite3.Error, asyncio.TimeoutError}
+
+
+async def test_rate_limit_delay_sleeps_within_configured_jitter(sync, monkeypatch):
+    """The jitter delay comes from the OS-entropy RNG and stays within the configured bounds."""
+    assert isinstance(_private(bs, "_rng"), bs.random.SystemRandom)
+    sync.config.min_delay_seconds = 0.5
+    sync.config.max_delay_seconds = 1.5
+    slept = []
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr(bs.asyncio, "sleep", fake_sleep)
+    for _ in range(20):
+        await _private(sync, "_rate_limit_delay")()
+    assert len(slept) == 20
+    assert all(0.5 <= delay <= 1.5 for delay in slept)
+    assert sync.stats.activity.last_request_time > 0
