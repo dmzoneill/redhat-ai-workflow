@@ -698,7 +698,6 @@ export class CommandCenterPanel {
     // Initialize the tab manager
     this._tabManager = new TabManager();
     this._tabManager.setContext({
-      extensionUri: this._extensionUri,
       webview: this._panel.webview,
     });
     // Inject services into tabs so they can use Services instead of D-Bus directly
@@ -731,7 +730,6 @@ export class CommandCenterPanel {
     debugLog("Constructor - initializing HtmlGenerator...");
     // Initialize the HTML generator
     this._htmlGenerator = new HtmlGenerator(this._tabManager, {
-      extensionUri: this._extensionUri,
       webview: this._panel.webview,
       currentTab: this._currentTab,
     });
@@ -765,7 +763,6 @@ export class CommandCenterPanel {
         // Second, try to handle via MessageRouter
         const routerContext: MessageContext = {
           panel: this._panel,
-          extensionUri: this._extensionUri,
           postMessage: (msg) => this._panel.webview.postMessage(msg),
         };
         const handledByRouter = await this._messageRouter.route(
@@ -866,7 +863,6 @@ export class CommandCenterPanel {
 
   private _getInferenceContext(): InferenceContext {
     return {
-      extensionUri: this._extensionUri,
       ollama: this._ollama,
       webview: this._panel.webview,
       tabManager: this._tabManager,

@@ -22,7 +22,6 @@ function debugLog(msg: string): void {
 }
 
 export interface InferenceContext {
-  extensionUri: vscode.Uri;
   ollama: Record<string, OllamaStatus>;
   webview: vscode.Webview;
   tabManager: TabManager;
@@ -378,7 +377,8 @@ export async function runContextTest(
 
     // Use external Python script
     const scriptPath = path.join(
-      ctx.extensionUri.fsPath,
+      __dirname,
+      "..",
       "scripts",
       "slack_persona_test.py",
     );
@@ -556,7 +556,8 @@ export async function fetchContextStatus(ctx: InferenceContext): Promise<void> {
 
     // Use external Python script with --status-only flag
     const scriptPath = path.join(
-      ctx.extensionUri.fsPath,
+      __dirname,
+      "..",
       "scripts",
       "slack_persona_test.py",
     );
