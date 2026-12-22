@@ -17,18 +17,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pptx import Presentation
+from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN
 from pptx.presentation import Presentation as PptxPresentation
 from pptx.util import Inches, Pt
-
-
-def RgbColor(r: int, g: int, b: int):
-    """Create an RGB color from components."""
-    # In python-pptx, we set colors via the .rgb property with an RGBColor
-    from pptx.dml.color import RGBColor
-
-    return RGBColor(r, g, b)
 
 
 @dataclass
@@ -42,159 +35,153 @@ class Slide:
     slide_type: str = "content"  # title, content, code, diagram
 
 
+class _MarkdownSlideParser:
+    """Stateful parser turning a markdown outline into Slide objects."""
+
+    def __init__(self) -> None:
+        self.slides: list[Slide] = []
+        self.current_slide: Slide | None = None
+        self.in_code_block = False
+        self.code_content: list[str] = []
+        self.in_speaker_notes = False
+
+    def _start_slide(self, title: str, slide_type: str = "content") -> None:
+        if self.current_slide is not None:
+            self.slides.append(self.current_slide)
+        self.current_slide = Slide(title=title, slide_type=slide_type)
+        if slide_type == "content":
+            self.in_speaker_notes = False
+
+    def _handle_code_line(self, line: str) -> bool:
+        if line.startswith("```"):
+            if self.in_code_block:
+                if self.code_content and self.current_slide is not None:
+                    self.current_slide.content.append({"type": "code", "content": "\n".join(self.code_content)})
+                self.code_content = []
+                self.in_code_block = False
+            else:
+                self.in_code_block = True
+            return True
+        if self.in_code_block:
+            self.code_content.append(line)
+            return True
+        return False
+
+    def _handle_speaker_notes(self, line: str) -> bool:
+        if self.current_slide is None:
+            return False
+        if line.startswith(("> **Speaker Notes**:", "> Speaker Notes:")):
+            self.in_speaker_notes = True
+            notes_text = line.split(":", 1)[1].strip() if ":" in line else ""
+            self.current_slide.speaker_notes = notes_text
+            return True
+        if self.in_speaker_notes and line.startswith(">"):
+            self.current_slide.speaker_notes += " " + line[1:].strip()
+            return True
+        if self.in_speaker_notes:
+            self.in_speaker_notes = False
+        return False
+
+    def _handle_content_line(self, line: str) -> None:
+        slide = self.current_slide
+        if slide is None or line.startswith("**Title**:"):
+            return
+        if line.startswith("**Subtitle**:"):
+            slide.subtitle = line.replace("**Subtitle**:", "").strip()
+            return
+        if line.startswith(("- ", "* ")):
+            bullet = re.sub(r"\*\*(.+?)\*\*", r"\1", line[2:].strip())
+            bullet = re.sub(r"\[(.+?)\]\(.+?\)", r"\1", bullet)
+            slide.content.append({"type": "bullet", "content": bullet})
+            return
+        if line.startswith("**") and line.endswith("**:"):
+            slide.content.append({"type": "header", "content": line.strip("*:").strip()})
+            return
+        if line.startswith("**") and "**:" in line:
+            header, content = line.split("**:", 1)
+            slide.content.append(
+                {
+                    "type": "header",
+                    "content": f"{header.strip('*').strip()}: {content.strip()}",
+                }
+            )
+
+    def _consume_table(self, lines: list[str], start_idx: int) -> int:
+        table_rows: list[list[str]] = []
+        idx = start_idx
+        while idx < len(lines) and lines[idx].startswith("|"):
+            row = lines[idx]
+            if not row.startswith(("|--", "| --")):
+                cells = [c.strip() for c in row.split("|")[1:-1]]
+                if cells:
+                    table_rows.append(cells)
+            idx += 1
+        if table_rows and self.current_slide is not None:
+            self.current_slide.content.append({"type": "table", "content": table_rows})
+        return idx
+
+    def parse(self, md_content: str) -> list[Slide]:
+        """Parse markdown outline text into a list of Slide objects."""
+        lines = md_content.split("\n")
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
+            if (
+                line.startswith(
+                    (
+                        "# AI Workflow Engineer Onboarding Slides",
+                        "> **Purpose**",
+                        "> **Duration**",
+                        "> **Audience**",
+                    )
+                )
+                or line.strip() == "---"
+            ):
+                idx += 1
+                continue
+            if line.startswith(("## Appendix", "## Tips for Google Slides")):
+                break
+
+            slide_match = re.match(r"^### Slide \d+: (.+)$", line)
+            if slide_match:
+                self._start_slide(slide_match.group(1).strip())
+                idx += 1
+                continue
+
+            part_match = re.match(r"^## Part \d+: (.+)$", line)
+            if part_match:
+                self._start_slide(part_match.group(1).strip(), slide_type="section")
+                idx += 1
+                continue
+
+            if self.current_slide is None:
+                idx += 1
+                continue
+
+            if self._handle_code_line(line) or self._handle_speaker_notes(line):
+                idx += 1
+                continue
+
+            if line.startswith("|") and "|" in line[1:]:
+                idx = self._consume_table(lines, idx)
+                continue
+
+            self._handle_content_line(line)
+            idx += 1
+
+        if self.current_slide is not None:
+            self.slides.append(self.current_slide)
+        return self.slides
+
+
 def parse_markdown(md_content: str) -> list[Slide]:
     """Parse markdown outline into slide objects."""
-    slides = []
-    current_slide = None
-    in_code_block = False
-    code_content: list[str] = []
-    in_speaker_notes = False
-
-    lines = md_content.split("\n")
-    i = 0
-
-    while i < len(lines):
-        line = lines[i]
-
-        # Skip front matter and meta sections
-        if line.startswith("# AI Workflow Engineer Onboarding Slides"):
-            i += 1
-            continue
-        if line.startswith(("> **Purpose**", "> **Duration**", "> **Audience**")):
-            i += 1
-            continue
-
-        # New slide marker: ### Slide N: Title
-        slide_match = re.match(r"^### Slide \d+: (.+)$", line)
-        if slide_match:
-            if current_slide:
-                slides.append(current_slide)
-            current_slide = Slide(title=slide_match.group(1).strip())
-            in_speaker_notes = False
-            i += 1
-            continue
-
-        # Part header - create section slide
-        part_match = re.match(r"^## Part \d+: (.+)$", line)
-        if part_match:
-            if current_slide:
-                slides.append(current_slide)
-            current_slide = Slide(title=part_match.group(1).strip(), slide_type="section")
-            i += 1
-            continue
-
-        # Skip appendix and tips sections
-        if line.startswith(("## Appendix", "## Tips for Google Slides")):
-            break
-
-        # Skip horizontal rules
-        if line.strip() == "---":
-            i += 1
-            continue
-
-        if current_slide is None:
-            i += 1
-            continue
-
-        # Code blocks
-        if line.startswith("```"):
-            if in_code_block:
-                # End of code block
-                if code_content:
-                    current_slide.content.append({"type": "code", "content": "\n".join(code_content)})
-                code_content = []
-                in_code_block = False
-            else:
-                # Start of code block
-                in_code_block = True
-            i += 1
-            continue
-
-        if in_code_block:
-            code_content.append(line)
-            i += 1
-            continue
-
-        # Speaker notes
-        if line.startswith(("> **Speaker Notes**:", "> Speaker Notes:")):
-            in_speaker_notes = True
-            notes_text = line.split(":", 1)[1].strip() if ":" in line else ""
-            current_slide.speaker_notes = notes_text
-            i += 1
-            continue
-
-        if in_speaker_notes and line.startswith(">"):
-            current_slide.speaker_notes += " " + line[1:].strip()
-            i += 1
-            continue
-        elif in_speaker_notes and not line.startswith(">"):
-            in_speaker_notes = False
-
-        # Title/Subtitle
-        if line.startswith("**Title**:"):
-            # Already have title from slide header
-            i += 1
-            continue
-
-        if line.startswith("**Subtitle**:"):
-            current_slide.subtitle = line.replace("**Subtitle**:", "").strip()
-            i += 1
-            continue
-
-        # Key points / bullet lists
-        if line.startswith(("- ", "* ")):
-            bullet_text = line[2:].strip()
-            # Clean up markdown formatting
-            bullet_text = re.sub(r"\*\*(.+?)\*\*", r"\1", bullet_text)  # Remove bold
-            bullet_text = re.sub(r"\[(.+?)\]\(.+?\)", r"\1", bullet_text)  # Remove links
-            current_slide.content.append({"type": "bullet", "content": bullet_text})
-            i += 1
-            continue
-
-        # Tables - convert to text
-        if line.startswith("|") and "|" in line[1:]:
-            # Parse table
-            table_rows = []
-            while i < len(lines) and lines[i].startswith("|"):
-                row = lines[i]
-                if not row.startswith("|--") and not row.startswith("| --"):
-                    cells = [c.strip() for c in row.split("|")[1:-1]]
-                    if cells:
-                        table_rows.append(cells)
-                i += 1
-            if table_rows:
-                current_slide.content.append({"type": "table", "content": table_rows})
-            continue
-
-        # Regular text paragraphs (bold headers)
-        if line.startswith("**") and line.endswith("**:"):
-            header = line.strip("*:").strip()
-            current_slide.content.append({"type": "header", "content": header})
-            i += 1
-            continue
-
-        if line.startswith("**") and "**:" in line:
-            # Header with inline content
-            parts = line.split("**:", 1)
-            if len(parts) == 2:
-                header = parts[0].strip("*").strip()
-                content = parts[1].strip()
-                current_slide.content.append({"type": "header", "content": f"{header}: {content}"})
-            i += 1
-            continue
-
-        i += 1
-
-    # Don't forget the last slide
-    if current_slide:
-        slides.append(current_slide)
-
-    return slides
+    return _MarkdownSlideParser().parse(md_content)
 
 
-TITLE_COLOR = RgbColor(99, 102, 241)  # Indigo-500
-ACCENT_COLOR = RgbColor(139, 92, 246)  # Purple-500
-TEXT_COLOR = RgbColor(31, 41, 55)  # Gray-800
+TITLE_COLOR = RGBColor(99, 102, 241)  # Indigo-500
+ACCENT_COLOR = RGBColor(139, 92, 246)  # Purple-500
+TEXT_COLOR = RGBColor(31, 41, 55)  # Gray-800
 
 
 def resolve_workspace_path(path: Path, base_dir: Path | None = None) -> Path:
@@ -228,7 +215,7 @@ def _add_section_slide(prs: PptxPresentation, slide_data: Slide) -> None:
     p.text = slide_data.title
     p.font.size = Pt(54)
     p.font.bold = True
-    p.font.color.rgb = RgbColor(255, 255, 255)
+    p.font.color.rgb = RGBColor(255, 255, 255)
     p.alignment = PP_ALIGN.CENTER
 
 
