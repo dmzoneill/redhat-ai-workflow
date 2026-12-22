@@ -265,7 +265,9 @@ export class SessionService {
       );
       return true;
     } catch (e: unknown) {
-      this.notifications.error(`Failed to copy session ID: ${errorMessage(e)}`);
+      void this.notifications.error(
+        `Failed to copy session ID: ${errorMessage(e)}`,
+      );
       return false;
     }
   }
@@ -307,7 +309,7 @@ export class SessionService {
       return true;
     } catch (e: unknown) {
       logger.error("openChatSession error", e);
-      this.notifications.error(`Failed to open chat: ${errorMessage(e)}`);
+      void this.notifications.error(`Failed to open chat: ${errorMessage(e)}`);
       return false;
     }
   }
@@ -323,7 +325,7 @@ export class SessionService {
       await this.notifications.info("Meeting notes feature coming soon");
       return [];
     } catch (e: unknown) {
-      this.notifications.error(
+      void this.notifications.error(
         `Failed to load meeting notes: ${errorMessage(e)}`,
       );
       return [];

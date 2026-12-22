@@ -5,7 +5,7 @@ export interface MockDbusResult {
 }
 
 export const clipboardWrites: string[] = [];
-export let clipboardError: Error | null = null;
+let clipboardError: Error | null = null;
 export const dbusResponses = new Map<string, MockDbusResult>();
 export const dbusErrors = new Map<string, Error>();
 
