@@ -179,16 +179,19 @@ export async function handleCreateSessionAction(
 
       case "stopLoop":
         // Stop a Ralph Wiggum loop
-        if (message.sessionId) {
-          const loopConfigPath = path.join(
+        if (message.sessionId && /^[a-zA-Z0-9_-]+$/.test(message.sessionId)) {
+          const loopsDir = path.join(
             os.homedir(),
             ".config",
             "aa-workflow",
             "ralph_loops",
-            `session_${message.sessionId}.json`,
           );
-          if (fs.existsSync(loopConfigPath)) {
-            fs.unlinkSync(loopConfigPath);
+          const targetName = `session_${message.sessionId}.json`;
+          if (
+            fs.existsSync(loopsDir) &&
+            fs.readdirSync(loopsDir).includes(targetName)
+          ) {
+            fs.unlinkSync(`${loopsDir}${path.sep}${targetName}`);
             vscode.window.showInformationMessage(
               `Stopped loop for session ${message.sessionId}`,
             );

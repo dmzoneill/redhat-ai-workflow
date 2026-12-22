@@ -190,7 +190,8 @@ export async function runInferenceTest(
 
     // Use external Python script instead of inline script
     const scriptPath = path.join(
-      ctx.extensionUri.fsPath,
+      __dirname,
+      "..",
       "scripts",
       "inference_test.py",
     );

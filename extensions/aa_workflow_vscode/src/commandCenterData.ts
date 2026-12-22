@@ -184,10 +184,10 @@ export function loadVectorStats(): {
       return result;
     }
 
-    const projects = fs.readdirSync(vectorDir).filter((f) => {
-      const stat = fs.statSync(path.join(vectorDir, f));
-      return stat.isDirectory();
-    });
+    const projects = fs
+      .readdirSync(vectorDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
 
     let totalSizeBytes = 0;
 
@@ -204,19 +204,23 @@ export function loadVectorStats(): {
         // Calculate disk size
         let diskSizeBytes = 0;
         const projectDir = path.join(vectorDir, project);
-        const walkDir = (dir: string) => {
-          const files = fs.readdirSync(dir);
-          for (const file of files) {
-            const filePath = path.join(dir, file);
-            const stat = fs.statSync(filePath);
-            if (stat.isDirectory()) {
-              walkDir(filePath);
+        const stack: string[] = [projectDir];
+        while (stack.length > 0) {
+          const currentDir = stack.pop();
+          if (!currentDir) {
+            continue;
+          }
+          for (const entry of fs.readdirSync(currentDir, {
+            withFileTypes: true,
+          })) {
+            const entryPath = `${currentDir}${path.sep}${entry.name}`;
+            if (entry.isDirectory()) {
+              stack.push(entryPath);
             } else {
-              diskSizeBytes += stat.size;
+              diskSizeBytes += fs.statSync(entryPath).size;
             }
           }
-        };
-        walkDir(projectDir);
+        }
         totalSizeBytes += diskSizeBytes;
 
         // Format disk size

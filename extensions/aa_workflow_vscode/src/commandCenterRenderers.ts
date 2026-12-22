@@ -116,18 +116,29 @@ export function renderWorkspaces(ctx: WorkspaceRenderContext): string {
   return renderSessionsGrouped(ctx);
 }
 
-export function renderSessionsTable(ctx: WorkspaceRenderContext): string {
-  // Collect all sessions for table view
-  const allSessions: Array<{
-    session: ChatSession;
-    workspaceUri: string;
-    workspaceProject: string | null;
-    isActive: boolean;
-  }> = [];
+interface SessionListItem {
+  session: ChatSession;
+  workspaceUri: string;
+  workspaceProject: string | null;
+  isActive: boolean;
+}
 
-  // Get the active session ID from workspace state (synced from Cursor's lastFocusedComposerIds)
-  if (ctx.workspaceState) {
-    for (const [uri, ws] of Object.entries(ctx.workspaceState)) {
+const EMPTY_SESSIONS_HTML = `
+      <div class="empty-state">
+        <div class="empty-state-icon">💬</div>
+        <div>No active sessions</div>
+        <div class="text-sm mt-8">
+          Start a session with <code>session_start()</code> in a Cursor chat
+        </div>
+      </div>
+    `;
+
+function collectSortedSessions(
+  workspaceState: WorkspaceExportedState | null,
+): SessionListItem[] {
+  const allSessions: SessionListItem[] = [];
+  if (workspaceState) {
+    for (const [uri, ws] of Object.entries(workspaceState)) {
       const sessions = ws.sessions || {};
       for (const [sid, session] of Object.entries(sessions)) {
         allSessions.push({
@@ -140,19 +151,6 @@ export function renderSessionsTable(ctx: WorkspaceRenderContext): string {
     }
   }
 
-  if (allSessions.length === 0) {
-    return `
-      <div class="empty-state">
-        <div class="empty-state-icon">💬</div>
-        <div>No active sessions</div>
-        <div class="text-sm mt-8">
-          Start a session with <code>session_start()</code> in a Cursor chat
-        </div>
-      </div>
-    `;
-  }
-
-  // Sort by last activity (most recent first)
   allSessions.sort((a, b) => {
     const aTime = a.session?.last_activity
       ? new Date(a.session.last_activity).getTime()
@@ -163,10 +161,17 @@ export function renderSessionsTable(ctx: WorkspaceRenderContext): string {
     return bTime - aTime;
   });
 
-  // If no active session from Cursor, mark the most recent as active
-  const hasActiveSession = allSessions.some((s) => s.isActive);
-  if (!hasActiveSession && allSessions.length > 0) {
+  if (allSessions.length > 0 && !allSessions.some((item) => item.isActive)) {
     allSessions[0].isActive = true;
+  }
+
+  return allSessions;
+}
+
+export function renderSessionsTable(ctx: WorkspaceRenderContext): string {
+  const allSessions = collectSortedSessions(ctx.workspaceState);
+  if (allSessions.length === 0) {
+    return EMPTY_SESSIONS_HTML;
   }
 
   return `
@@ -258,55 +263,9 @@ export function renderSessionsTable(ctx: WorkspaceRenderContext): string {
 }
 
 export function renderSessionsGrouped(ctx: WorkspaceRenderContext): string {
-  // Only show initialized MCP sessions
-  const allSessions: Array<{
-    session: ChatSession;
-    workspaceUri: string;
-    workspaceProject: string | null;
-    isActive: boolean;
-  }> = [];
-
-  if (ctx.workspaceState) {
-    for (const [uri, ws] of Object.entries(ctx.workspaceState)) {
-      const sessions = ws.sessions || {};
-      for (const [sid, session] of Object.entries(sessions)) {
-        allSessions.push({
-          session: session as ChatSession,
-          workspaceUri: uri,
-          workspaceProject: ws.project,
-          isActive: sid === ws.active_session_id, // From Cursor's lastFocusedComposerIds
-        });
-      }
-    }
-  }
-
+  const allSessions = collectSortedSessions(ctx.workspaceState);
   if (allSessions.length === 0) {
-    return `
-      <div class="empty-state">
-        <div class="empty-state-icon">💬</div>
-        <div>No active sessions</div>
-        <div class="text-sm mt-8">
-          Start a session with <code>session_start()</code> in a Cursor chat
-        </div>
-      </div>
-    `;
-  }
-
-  // Sort all sessions by last_activity to find the most recent one
-  allSessions.sort((a, b) => {
-    const aTime = a.session?.last_activity
-      ? new Date(a.session.last_activity).getTime()
-      : 0;
-    const bTime = b.session?.last_activity
-      ? new Date(b.session.last_activity).getTime()
-      : 0;
-    return bTime - aTime;
-  });
-
-  // If no active session from Cursor, mark the most recent as active
-  const hasActiveSession = allSessions.some((s) => s.isActive);
-  if (!hasActiveSession && allSessions.length > 0) {
-    allSessions[0].isActive = true;
+    return EMPTY_SESSIONS_HTML;
   }
 
   // Group sessions by project
