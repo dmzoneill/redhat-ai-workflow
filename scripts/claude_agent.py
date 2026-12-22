@@ -44,8 +44,8 @@ try:
         ToolResult,
         get_available_skills_description,
     )
-except ImportError:
-    raise
+except ImportError as exc:
+    raise ImportError("Unable to import scripts.claude_agent helper modules") from exc
 logger = logging.getLogger(__name__)
 
 _AGENT_DEPS: dict[str, Any] = {}

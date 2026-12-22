@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -87,32 +89,22 @@ async def test_run_command_uses_async_subprocess_and_strips_venv(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """_run_command uses asyncio.create_subprocess_exec (S7487) and strips virtualenv env vars."""
+    """_run_command offloads subprocess execution via asyncio.to_thread (S7487) and strips venv vars."""
     captured: dict[str, Any] = {}
 
-    fake_proc = SimpleNamespace(
-        returncode=0,
-        communicate=AsyncMock(return_value=(b"hello stdout\n", b"")),
-        kill=MagicMock(),
-        wait=AsyncMock(return_value=0),
-    )
-
-    async def _fake_exec(
-        *cmd: str,
-        stdout: Any = None,
-        stderr: Any = None,
-        cwd: str | None = None,
-        env: dict[str, str] | None = None,
-    ) -> Any:
-        del stdout, stderr
-        captured["cmd"] = cmd
-        captured["env"] = env
+    def _fake_run_sync(
+        cmd: list[str],
+        cwd: str,
+        run_env: dict[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = tuple(cmd)
         captured["cwd"] = cwd
-        return fake_proc
+        captured["env"] = run_env
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="hello stdout\n", stderr="")
 
     monkeypatch.setenv("VIRTUAL_ENV", "/fake/venv")
     monkeypatch.setenv("PIPENV_ACTIVE", "1")
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(claude_agent_executor.ToolExecutor, "_run_command_sync", staticmethod(_fake_run_sync))
 
     executor = claude_agent_executor.ToolExecutor(tmp_path)
     out = await executor.execute("jira_view", {"issue_key": "AAP-123"})
@@ -129,34 +121,38 @@ async def test_run_command_handles_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """_run_command kills the subprocess and returns a timeout message on TimeoutError."""
-    killed = {"value": False}
+    """_run_command returns a friendly timeout message on subprocess.TimeoutExpired."""
 
-    def _mark_killed() -> None:
-        killed["value"] = True
+    def _raise_timeout(
+        cmd: list[str],
+        cwd: str,
+        run_env: dict[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        del cwd, run_env
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
 
-    slow_proc = SimpleNamespace(
-        returncode=None,
-        communicate=AsyncMock(side_effect=TimeoutError),
-        kill=_mark_killed,
-        wait=AsyncMock(return_value=-9),
-    )
+    monkeypatch.setattr(claude_agent_executor.ToolExecutor, "_run_command_sync", staticmethod(_raise_timeout))
 
-    async def _fake_exec(
-        *_cmd: str,
-        stdout: Any = None,
-        stderr: Any = None,
-        cwd: str | None = None,
-        env: dict[str, str] | None = None,
-    ) -> Any:
-        del stdout, stderr, cwd, env
-        return slow_proc
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
     executor = claude_agent_executor.ToolExecutor(tmp_path)
-    out = await executor.execute("jira_view", {"issue_key": "AAP-999"})
+    out = await executor.execute("jira_view", {"issue_key": "AAP-123"})
     assert "timed out" in out.lower()
-    assert killed["value"] is True
+
+
+def test_direct_script_invocation_help() -> None:
+    """Verify `python scripts/claude_agent.py --help` runs directly from repo root without PYTHONPATH."""
+    repo_root = Path(__file__).resolve().parents[1]
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        [sys.executable, "scripts/claude_agent.py", "--help"],
+        cwd=repo_root,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Claude Agent CLI smoke test" in proc.stdout
 
 
 @pytest.mark.asyncio
