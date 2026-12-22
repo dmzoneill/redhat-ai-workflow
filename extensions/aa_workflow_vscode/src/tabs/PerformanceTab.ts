@@ -12,7 +12,7 @@
  */
 
 import * as vscode from "vscode";
-import { BaseTab, TabConfig, dbus, createLogger } from "./BaseTab";
+import { BaseTab, dbus, createLogger } from "./BaseTab";
 
 const logger = createLogger("PerformanceTab");
 
@@ -144,8 +144,21 @@ interface StrategyAlignment {
   senders: string[];
   priorities: StrategyAlignmentPriority[];
   themes: { name: string; matched_keywords: string[]; strength: number }[];
-  pillar_summary: Record<string, { competency_points: number; priority_count: number; covered: number; gaps: number }>;
-  coverage_summary: { total_priorities: number; covered: number; gaps: number; coverage_pct: number };
+  pillar_summary: Record<
+    string,
+    {
+      competency_points: number;
+      priority_count: number;
+      covered: number;
+      gaps: number;
+    }
+  >;
+  coverage_summary: {
+    total_priorities: number;
+    covered: number;
+    gaps: number;
+    coverage_pct: number;
+  };
   user_work_summary?: { jira_issues: number; gitlab_mrs: number };
 }
 
@@ -190,6 +203,274 @@ interface ScoringConfig {
   daily_cap: number;
   target_per_competency: number;
   competencies: Record<string, ScoringCompConfig>;
+}
+
+// ============================================================
+// Runtime Type Narrowing Helpers
+// ============================================================
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {};
+}
+
+function asString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function asOptionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asNumber(value: unknown, fallback = 0): number {
+  return typeof value === "number" && !Number.isNaN(value) ? value : fallback;
+}
+
+function asOptionalNumber(value: unknown): number | undefined {
+  return typeof value === "number" && !Number.isNaN(value) ? value : undefined;
+}
+
+function asBoolean(value: unknown, fallback = false): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function parseNumberRecord(value: unknown): Record<string, number> {
+  if (!isRecord(value)) return {};
+  const entries: [string, number][] = [];
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === "number" && !Number.isNaN(item)) {
+      entries.push([key, item]);
+    }
+  }
+  return Object.fromEntries(entries);
+}
+
+function isCapturedDay(value: unknown): value is CapturedDay {
+  return isRecord(value) && typeof value.date === "string";
+}
+
+function isCoverageInfo(value: unknown): value is CoverageInfo {
+  return (
+    isRecord(value) &&
+    typeof value.total_weekdays === "number" &&
+    typeof value.captured === "number" &&
+    typeof value.percentage === "number"
+  );
+}
+
+function isIssueNode(value: unknown): value is IssueNode {
+  return isRecord(value) && typeof value.key === "string";
+}
+
+function parseIssueNodeList(value: unknown): IssueNode[] {
+  return Array.isArray(value) ? value.filter(isIssueNode) : [];
+}
+
+function parseIssueHierarchy(data: unknown): IssueHierarchy | null {
+  if (!isRecord(data)) return null;
+  return {
+    strategies: parseIssueNodeList(data.strategies),
+    unattached_epics: parseIssueNodeList(data.unattached_epics),
+    uncategorized: parseIssueNodeList(data.uncategorized),
+    total_issues: asNumber(data.total_issues),
+    cached: asBoolean(data.cached),
+  };
+}
+
+function isDayEvent(value: unknown): value is DayEvent {
+  return isRecord(value) && typeof value.title === "string";
+}
+
+function isDayDetail(value: unknown): value is DayDetail {
+  return (
+    isRecord(value) &&
+    typeof value.date === "string" &&
+    Array.isArray(value.events)
+  );
+}
+
+function isCompetencyEvidence(value: unknown): value is CompetencyEvidence {
+  return isRecord(value) && typeof value.title === "string";
+}
+
+function parseCompetencyEvidenceMap(
+  value: unknown,
+): Record<string, CompetencyEvidence[]> {
+  if (!isRecord(value)) return {};
+  const entries: [string, CompetencyEvidence[]][] = [];
+  for (const [key, items] of Object.entries(value)) {
+    if (Array.isArray(items)) {
+      entries.push([key, items.filter(isCompetencyEvidence)]);
+    }
+  }
+  return Object.fromEntries(entries);
+}
+
+function isCompetencyMeta(value: unknown): value is CompetencyMeta {
+  return isRecord(value) && typeof value.name === "string";
+}
+
+function parseCompetencyMetaMap(
+  value: unknown,
+): Record<string, CompetencyMeta> {
+  if (!isRecord(value)) return {};
+  const entries: [string, CompetencyMeta][] = [];
+  for (const [key, item] of Object.entries(value)) {
+    if (isCompetencyMeta(item)) {
+      entries.push([key, item]);
+    }
+  }
+  return Object.fromEntries(entries);
+}
+
+function isGapSuggestion(value: unknown): value is GapSuggestion {
+  return isRecord(value) && typeof value.percentage === "number";
+}
+
+function parseGapSuggestionMap(value: unknown): Record<string, GapSuggestion> {
+  if (!isRecord(value)) return {};
+  const entries: [string, GapSuggestion][] = [];
+  for (const [key, item] of Object.entries(value)) {
+    if (isGapSuggestion(item)) {
+      entries.push([key, item]);
+    }
+  }
+  return Object.fromEntries(entries);
+}
+
+function isCompetencyScore(value: unknown): value is CompetencyScore {
+  return (
+    isRecord(value) &&
+    typeof value.points === "number" &&
+    typeof value.percentage === "number"
+  );
+}
+
+function parseCompetencyScoreMap(
+  value: unknown,
+): Record<string, CompetencyScore> {
+  if (!isRecord(value)) return {};
+  const entries: [string, CompetencyScore][] = [];
+  for (const [key, item] of Object.entries(value)) {
+    if (isCompetencyScore(item)) {
+      entries.push([key, item]);
+    }
+  }
+  return Object.fromEntries(entries);
+}
+
+function isQuestionSummary(value: unknown): value is QuestionSummary {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.text === "string"
+  );
+}
+
+function isScoringConfig(value: unknown): value is ScoringConfig {
+  return (
+    isRecord(value) &&
+    typeof value.min_signals === "number" &&
+    typeof value.daily_cap === "number" &&
+    typeof value.target_per_competency === "number" &&
+    isRecord(value.competencies)
+  );
+}
+
+function isStrategyAlignment(value: unknown): value is StrategyAlignment {
+  return (
+    isRecord(value) &&
+    typeof value.emails_loaded === "number" &&
+    Array.isArray(value.priorities)
+  );
+}
+
+function parsePerformanceStatePatch(
+  data: Record<string, unknown>,
+): Partial<PerformanceState> {
+  const patch: Partial<PerformanceState> = {};
+  if (typeof data.last_updated === "string")
+    patch.last_updated = data.last_updated;
+  if (typeof data.quarter === "string") patch.quarter = data.quarter;
+  if (typeof data.day_of_quarter === "number")
+    patch.day_of_quarter = data.day_of_quarter;
+  if (typeof data.overall_percentage === "number")
+    patch.overall_percentage = data.overall_percentage;
+  if (isRecord(data.competencies))
+    patch.competencies = parseCompetencyScoreMap(data.competencies);
+  if (Array.isArray(data.highlights))
+    patch.highlights = asStringArray(data.highlights);
+  if (Array.isArray(data.gaps)) patch.gaps = asStringArray(data.gaps);
+  if (Array.isArray(data.questions_summary)) {
+    patch.questions_summary = data.questions_summary.filter(isQuestionSummary);
+  }
+  if (Array.isArray(data.captured_days))
+    patch.captured_days = data.captured_days.filter(isCapturedDay);
+  if (isCoverageInfo(data.coverage)) patch.coverage = data.coverage;
+  if (data.issue_hierarchy === null) {
+    patch.issue_hierarchy = null;
+  } else if (isRecord(data.issue_hierarchy)) {
+    patch.issue_hierarchy = parseIssueHierarchy(data.issue_hierarchy);
+  }
+  if (data.selected_date === null || typeof data.selected_date === "string") {
+    patch.selected_date = data.selected_date;
+  }
+  if (typeof data.calendar_month === "number")
+    patch.calendar_month = data.calendar_month;
+  if (typeof data.calendar_year === "number")
+    patch.calendar_year = data.calendar_year;
+  if (typeof data.active_tab === "string") patch.active_tab = data.active_tab;
+  if (data.day_detail === null) {
+    patch.day_detail = null;
+  } else if (isDayDetail(data.day_detail)) {
+    patch.day_detail = data.day_detail;
+  }
+  if (isRecord(data.competency_evidence)) {
+    patch.competency_evidence = parseCompetencyEvidenceMap(
+      data.competency_evidence,
+    );
+  }
+  if (isRecord(data.competency_meta)) {
+    patch.competency_meta = parseCompetencyMetaMap(data.competency_meta);
+  }
+  if (isRecord(data.gap_suggestions)) {
+    patch.gap_suggestions = parseGapSuggestionMap(data.gap_suggestions);
+  }
+  if (
+    data.expanded_competency === null ||
+    typeof data.expanded_competency === "string"
+  ) {
+    patch.expanded_competency = data.expanded_competency;
+  }
+  if (data.scoring_config === null) {
+    patch.scoring_config = null;
+  } else if (isScoringConfig(data.scoring_config)) {
+    patch.scoring_config = data.scoring_config;
+  }
+  if (typeof data.scoring_config_expanded === "boolean") {
+    patch.scoring_config_expanded = data.scoring_config_expanded;
+  }
+  if (
+    data.scoring_comp_expanded === null ||
+    typeof data.scoring_comp_expanded === "string"
+  ) {
+    patch.scoring_comp_expanded = data.scoring_comp_expanded;
+  }
+  if (data.strategy_alignment === null) {
+    patch.strategy_alignment = null;
+  } else if (isStrategyAlignment(data.strategy_alignment)) {
+    patch.strategy_alignment = data.strategy_alignment;
+  }
+  return patch;
 }
 
 // ============================================================
@@ -248,7 +529,11 @@ export class PerformanceTab extends BaseTab {
     const now = new Date();
     const quarter = Math.floor(now.getMonth() / 3);
     const quarterStart = new Date(now.getFullYear(), quarter * 3, 1);
-    return Math.floor((now.getTime() - quarterStart.getTime()) / (1000 * 60 * 60 * 24)) + 1;
+    return (
+      Math.floor(
+        (now.getTime() - quarterStart.getTime()) / (1000 * 60 * 60 * 24),
+      ) + 1
+    );
   }
 
   // ============================================================
@@ -263,7 +548,7 @@ export class PerformanceTab extends BaseTab {
   /** Render multiple issue keys as links */
   private renderIssueLinks(keys: string[]): string {
     if (!keys || keys.length === 0) return "";
-    return keys.map(k => this.renderIssueLink(k)).join(" ");
+    return keys.map((k) => this.renderIssueLink(k)).join(" ");
   }
 
   // ============================================================
@@ -281,7 +566,9 @@ export class PerformanceTab extends BaseTab {
             ...this.state,
             ...statsState.performance,
           };
-          logger.info(`Loaded performance data: ${this.state.overall_percentage}%`);
+          logger.info(
+            `Loaded performance data: ${this.state.overall_percentage}%`,
+          );
         } else {
           logger.warn("No performance data in stats state");
         }
@@ -290,10 +577,14 @@ export class PerformanceTab extends BaseTab {
       // Load captured days for calendar
       try {
         const capturedResult = await dbus.stats_getCapturedDays();
-        if (capturedResult.success && capturedResult.data) {
-          const data = capturedResult.data as any;
-          this.state.captured_days = Array.isArray(data.days) ? data.days : [];
-          this.state.coverage = data.coverage || this.state.coverage;
+        if (capturedResult.success && isRecord(capturedResult.data)) {
+          const data = capturedResult.data;
+          this.state.captured_days = Array.isArray(data.days)
+            ? data.days.filter(isCapturedDay)
+            : [];
+          if (isCoverageInfo(data.coverage)) {
+            this.state.coverage = data.coverage;
+          }
         }
       } catch (e) {
         logger.warn(`Failed to load captured days: ${e}`);
@@ -303,14 +594,9 @@ export class PerformanceTab extends BaseTab {
       try {
         const hierarchyResult = await dbus.stats_getIssueHierarchy(false);
         if (hierarchyResult.success && hierarchyResult.data) {
-          const raw = hierarchyResult.data as any;
-          this.state.issue_hierarchy = {
-            strategies: Array.isArray(raw.strategies) ? raw.strategies : [],
-            unattached_epics: Array.isArray(raw.unattached_epics) ? raw.unattached_epics : [],
-            uncategorized: Array.isArray(raw.uncategorized) ? raw.uncategorized : [],
-            total_issues: raw.total_issues || 0,
-            cached: raw.cached || false,
-          };
+          this.state.issue_hierarchy = parseIssueHierarchy(
+            hierarchyResult.data,
+          );
         }
       } catch (e) {
         logger.warn(`Failed to load issue hierarchy: ${e}`);
@@ -319,11 +605,17 @@ export class PerformanceTab extends BaseTab {
       // Load competency evidence (for Competencies tab)
       try {
         const evidenceResult = await dbus.stats_getCompetencyEvidence();
-        if (evidenceResult.success && evidenceResult.data) {
-          const raw = evidenceResult.data as any;
-          this.state.competency_evidence = raw.competency_evidence || {};
-          this.state.competency_meta = raw.competency_meta || {};
-          this.state.gap_suggestions = raw.gap_suggestions || {};
+        if (evidenceResult.success && isRecord(evidenceResult.data)) {
+          const raw = evidenceResult.data;
+          this.state.competency_evidence = parseCompetencyEvidenceMap(
+            raw.competency_evidence,
+          );
+          this.state.competency_meta = parseCompetencyMetaMap(
+            raw.competency_meta,
+          );
+          this.state.gap_suggestions = parseGapSuggestionMap(
+            raw.gap_suggestions,
+          );
         }
       } catch (e) {
         logger.warn(`Failed to load competency evidence: ${e}`);
@@ -332,8 +624,10 @@ export class PerformanceTab extends BaseTab {
       // Load scoring config (for Competencies settings panel)
       try {
         const cfgResult = await dbus.stats_getScoringConfig();
-        if (cfgResult.success && cfgResult.data) {
-          this.state.scoring_config = (cfgResult.data as any).config || null;
+        if (cfgResult.success && isRecord(cfgResult.data)) {
+          this.state.scoring_config = isScoringConfig(cfgResult.data.config)
+            ? cfgResult.data.config
+            : null;
         }
       } catch (e) {
         logger.warn(`Failed to load scoring config: ${e}`);
@@ -369,9 +663,12 @@ export class PerformanceTab extends BaseTab {
       { id: "log", label: "Log", icon: "\u{270F}\uFE0F" },
     ];
 
-    const tabBar = tabs.map(t =>
-      `<button class="perf-tab${t.id === tab ? " perf-tab--active" : ""}" data-action="switchTab" data-key="${t.id}">${t.icon} ${t.label}</button>`
-    ).join("");
+    const tabBar = tabs
+      .map(
+        (t) =>
+          `<button class="perf-tab${t.id === tab ? " perf-tab--active" : ""}" data-action="switchTab" data-key="${t.id}">${t.icon} ${t.label}</button>`,
+      )
+      .join("");
 
     return `
       <!-- Compact Header -->
@@ -419,7 +716,8 @@ export class PerformanceTab extends BaseTab {
   private renderOverviewTab(): string {
     const align = this.state.strategy_alignment;
     const coveragePct = align?.coverage_summary?.coverage_pct ?? 0;
-    const coverageColor = coveragePct >= 70 ? "#10b981" : coveragePct >= 40 ? "#f59e0b" : "#ef4444";
+    const coverageColor =
+      coveragePct >= 70 ? "#10b981" : coveragePct >= 40 ? "#f59e0b" : "#ef4444";
 
     const quickStatsHtml = `
       <div class="grid-4">
@@ -456,15 +754,26 @@ export class PerformanceTab extends BaseTab {
     const pillarData = align?.pillar_summary || {};
     let pillarHtml = `<div class="section"><div class="section-title">Competency Pillars &amp; Strategy Alignment</div><div class="grid-3">`;
     for (const [pname, color] of Object.entries(pillarColors)) {
-      const pd = pillarData[pname] || { competency_points: 0, priority_count: 0, covered: 0, gaps: 0 };
+      const pd = pillarData[pname] || {
+        competency_points: 0,
+        priority_count: 0,
+        covered: 0,
+        gaps: 0,
+      };
       const icon = pillarIcons[pname] || "";
-      const catComps = Object.entries(this.state.competencies).filter(([id]) => {
-        const meta = this.state.competency_meta[id];
-        return meta?.category === pname;
-      });
-      const avgPct = catComps.length > 0
-        ? Math.round(catComps.reduce((s, [, c]) => s + c.percentage, 0) / catComps.length)
-        : 0;
+      const catComps = Object.entries(this.state.competencies).filter(
+        ([id]) => {
+          const meta = this.state.competency_meta[id];
+          return meta?.category === pname;
+        },
+      );
+      const avgPct =
+        catComps.length > 0
+          ? Math.round(
+              catComps.reduce((s, [, c]) => s + c.percentage, 0) /
+                catComps.length,
+            )
+          : 0;
 
       pillarHtml += `
         <div class="card" style="border-top: 3px solid ${color}; text-align: center;">
@@ -497,7 +806,7 @@ export class PerformanceTab extends BaseTab {
       strategyHtml += `<span>${align.coverage_summary.covered} of ${align.coverage_summary.total_priorities} priorities covered</span>`;
       strategyHtml += `<span>${align.emails_loaded} executive emails processed</span>`;
       if (align.senders.length > 0) {
-        strategyHtml += `<span>From: ${align.senders.map(s => this.escapeHtml(s)).join(", ")}</span>`;
+        strategyHtml += `<span>From: ${align.senders.map((s) => this.escapeHtml(s)).join(", ")}</span>`;
       }
       const uws = align.user_work_summary;
       if (uws) {
@@ -507,11 +816,22 @@ export class PerformanceTab extends BaseTab {
 
       strategyHtml += `<div class="overview-priorities">`;
       for (const prio of align.priorities) {
-        const statusClass = prio.status === "covered" ? "overview-prio-covered" : "overview-prio-gap";
-        const statusIcon = prio.status === "covered" ? "\u2705" : "\u26A0\uFE0F";
+        const statusClass =
+          prio.status === "covered"
+            ? "overview-prio-covered"
+            : "overview-prio-gap";
+        const statusIcon =
+          prio.status === "covered" ? "\u2705" : "\u26A0\uFE0F";
         const pillarColor = pillarColors[prio.pillar] || "#888";
-        const issueLinks = prio.matched_user_issues.map(k => this.renderIssueLink(k)).join(" ");
-        const mrLinks = (prio.matched_mrs || []).map(m => `<span class="overview-mr-badge">${this.escapeHtml(m)}</span>`).join(" ");
+        const issueLinks = prio.matched_user_issues
+          .map((k) => this.renderIssueLink(k))
+          .join(" ");
+        const mrLinks = (prio.matched_mrs || [])
+          .map(
+            (m) =>
+              `<span class="overview-mr-badge">${this.escapeHtml(m)}</span>`,
+          )
+          .join(" ");
         const allMatches = [issueLinks, mrLinks].filter(Boolean).join(" ");
 
         strategyHtml += `
@@ -529,7 +849,7 @@ export class PerformanceTab extends BaseTab {
       strategyHtml += `</div></div>`;
 
       // Gaps alert
-      const gapPrios = align.priorities.filter(p => p.status === "gap");
+      const gapPrios = align.priorities.filter((p) => p.status === "gap");
       if (gapPrios.length > 0) {
         strategyHtml += `<div class="section"><div class="section-title">Strategy Gaps (${gapPrios.length})</div>`;
         strategyHtml += `<div class="grid-auto">`;
@@ -646,9 +966,16 @@ export class PerformanceTab extends BaseTab {
     }
 
     const knownEventTypes = [
-      "commit", "mr_merged", "pr_merged", "pr_opened",
-      "pr_reviewed", "issue_resolved", "issue_created",
-      "issue_opened", "issue_closed", "review_given",
+      "commit",
+      "mr_merged",
+      "pr_merged",
+      "pr_opened",
+      "pr_reviewed",
+      "issue_resolved",
+      "issue_created",
+      "issue_opened",
+      "issue_closed",
+      "review_given",
     ];
 
     let compCards = "";
@@ -679,23 +1006,28 @@ export class PerformanceTab extends BaseTab {
               <div class="scoring-field-row">
                 <label>Event Types</label>
                 <div class="scoring-chips">
-                  ${knownEventTypes.map(et => {
-                    const active = comp.event_types.includes(et);
-                    return `<span class="scoring-chip${active ? " active" : ""}"
+                  ${knownEventTypes
+                    .map((et) => {
+                      const active = comp.event_types.includes(et);
+                      return `<span class="scoring-chip${active ? " active" : ""}"
                                   data-action="toggleEventType" data-comp="${this.escapeHtml(compId)}"
                                   data-value="${this.escapeHtml(et)}">${this.escapeHtml(et)}</span>`;
-                  }).join("")}
+                    })
+                    .join("")}
                 </div>
               </div>
 
               <div class="scoring-field-row">
                 <label>Phrases</label>
                 <div class="scoring-tags">
-                  ${comp.phrases.map(p =>
-                    `<span class="scoring-tag">${this.escapeHtml(p)}<span class="scoring-tag-x"
+                  ${comp.phrases
+                    .map(
+                      (p) =>
+                        `<span class="scoring-tag">${this.escapeHtml(p)}<span class="scoring-tag-x"
                       data-action="removePhrase" data-comp="${this.escapeHtml(compId)}"
-                      data-value="${this.escapeHtml(p)}">&times;</span></span>`
-                  ).join("")}
+                      data-value="${this.escapeHtml(p)}">&times;</span></span>`,
+                    )
+                    .join("")}
                   <input type="text" class="scoring-tag-input" placeholder="+ add phrase"
                          data-action="addPhrase" data-comp="${this.escapeHtml(compId)}" />
                 </div>
@@ -704,11 +1036,14 @@ export class PerformanceTab extends BaseTab {
               <div class="scoring-field-row">
                 <label>Keywords</label>
                 <div class="scoring-tags">
-                  ${comp.keywords.map(k =>
-                    `<span class="scoring-tag">${this.escapeHtml(k)}<span class="scoring-tag-x"
+                  ${comp.keywords
+                    .map(
+                      (k) =>
+                        `<span class="scoring-tag">${this.escapeHtml(k)}<span class="scoring-tag-x"
                       data-action="removeKeyword" data-comp="${this.escapeHtml(compId)}"
-                      data-value="${this.escapeHtml(k)}">&times;</span></span>`
-                  ).join("")}
+                      data-value="${this.escapeHtml(k)}">&times;</span></span>`,
+                    )
+                    .join("")}
                   <input type="text" class="scoring-tag-input" placeholder="+ add keyword"
                          data-action="addKeyword" data-comp="${this.escapeHtml(compId)}" />
                 </div>
@@ -811,8 +1146,18 @@ export class PerformanceTab extends BaseTab {
     const year = this.state.calendar_year;
 
     const monthNames = [
-      "January", "February", "March", "April", "May", "June",
-      "July", "August", "September", "October", "November", "December",
+      "January",
+      "February",
+      "March",
+      "April",
+      "May",
+      "June",
+      "July",
+      "August",
+      "September",
+      "October",
+      "November",
+      "December",
     ];
 
     const capturedSet = new Map<string, CapturedDay>();
@@ -849,7 +1194,7 @@ export class PerformanceTab extends BaseTab {
           <div class="perf-calendar-header">Fri</div>
     `;
 
-    let mondayOffset = startWeekday === 0 ? 6 : startWeekday - 1;
+    const mondayOffset = startWeekday === 0 ? 6 : startWeekday - 1;
     for (let i = 0; i < Math.min(mondayOffset, 5); i++) {
       html += `<div class="perf-calendar-day empty"></div>`;
     }
@@ -874,7 +1219,9 @@ export class PerformanceTab extends BaseTab {
 
       const dot = captured
         ? `<span class="perf-calendar-dot captured"></span>`
-        : (!isFuture ? `<span class="perf-calendar-dot missing"></span>` : "");
+        : !isFuture
+          ? `<span class="perf-calendar-dot missing"></span>`
+          : "";
 
       let eventInfo = "";
       if (captured) {
@@ -885,9 +1232,9 @@ export class PerformanceTab extends BaseTab {
         const maxCat = Math.max(tech, lead, deliv, 1);
         eventInfo = `
           <div class="perf-cal-cats">
-            <div class="perf-cal-cat-bar" title="Technical: ${tech}pts" style="height:${Math.round(tech / maxCat * 12)}px; background:#58a6ff;"></div>
-            <div class="perf-cal-cat-bar" title="Leadership: ${lead}pts" style="height:${Math.round(lead / maxCat * 12)}px; background:#f0883e;"></div>
-            <div class="perf-cal-cat-bar" title="Delivery: ${deliv}pts" style="height:${Math.round(deliv / maxCat * 12)}px; background:#3fb950;"></div>
+            <div class="perf-cal-cat-bar" title="Technical: ${tech}pts" style="height:${Math.round((tech / maxCat) * 12)}px; background:#58a6ff;"></div>
+            <div class="perf-cal-cat-bar" title="Leadership: ${lead}pts" style="height:${Math.round((lead / maxCat) * 12)}px; background:#f0883e;"></div>
+            <div class="perf-cal-cat-bar" title="Delivery: ${deliv}pts" style="height:${Math.round((deliv / maxCat) * 12)}px; background:#3fb950;"></div>
           </div>
           <span class="perf-calendar-events">${captured.total_points}pts</span>
         `;
@@ -913,7 +1260,9 @@ export class PerformanceTab extends BaseTab {
   private renderDayDetail(): string {
     if (!this.state.selected_date) return "";
 
-    const day = this.state.captured_days.find((d) => d.date === this.state.selected_date);
+    const day = this.state.captured_days.find(
+      (d) => d.date === this.state.selected_date,
+    );
     const detail = this.state.day_detail;
 
     if (!day) {
@@ -968,7 +1317,10 @@ export class PerformanceTab extends BaseTab {
     if (detail && detail.has_data && detail.events.length > 0) {
       html += `<div class="perf-day-events">`;
       for (const ev of detail.events) {
-        const pts = Object.values(ev.points || {}).reduce((a: number, b: number) => a + b, 0);
+        const pts = Object.values(ev.points || {}).reduce(
+          (a: number, b: number) => a + b,
+          0,
+        );
 
         // Build lineage breadcrumbs
         let lineageHtml = "";
@@ -977,18 +1329,27 @@ export class PerformanceTab extends BaseTab {
           for (const lin of ev.lineage) {
             const parts: string[] = [];
             if (lin.anstrat) {
-              parts.push(`<a class="perf-issue-link perf-lineage-anstrat" href="#" data-action="openIssue" data-key="${this.escapeHtml(lin.anstrat.key)}" title="${this.escapeHtml(lin.anstrat.summary)}">${this.escapeHtml(lin.anstrat.key)}</a>`);
+              parts.push(
+                `<a class="perf-issue-link perf-lineage-anstrat" href="#" data-action="openIssue" data-key="${this.escapeHtml(lin.anstrat.key)}" title="${this.escapeHtml(lin.anstrat.summary)}">${this.escapeHtml(lin.anstrat.key)}</a>`,
+              );
             }
             if (lin.epic) {
-              parts.push(`<a class="perf-issue-link perf-lineage-epic" href="#" data-action="openIssue" data-key="${this.escapeHtml(lin.epic.key)}" title="${this.escapeHtml(lin.epic.summary)}">${this.escapeHtml(lin.epic.key)}</a>`);
+              parts.push(
+                `<a class="perf-issue-link perf-lineage-epic" href="#" data-action="openIssue" data-key="${this.escapeHtml(lin.epic.key)}" title="${this.escapeHtml(lin.epic.summary)}">${this.escapeHtml(lin.epic.key)}</a>`,
+              );
             }
-            parts.push(`<a class="perf-issue-link" href="#" data-action="openIssue" data-key="${this.escapeHtml(lin.key)}" title="${this.escapeHtml(lin.summary)}">${this.escapeHtml(lin.key)}</a>`);
-            crumbs.push(parts.join(`<span class="perf-lineage-sep">\u203A</span>`));
+            parts.push(
+              `<a class="perf-issue-link" href="#" data-action="openIssue" data-key="${this.escapeHtml(lin.key)}" title="${this.escapeHtml(lin.summary)}">${this.escapeHtml(lin.key)}</a>`,
+            );
+            crumbs.push(
+              parts.join(`<span class="perf-lineage-sep">\u203A</span>`),
+            );
           }
           lineageHtml = `<div class="perf-event-lineage">${crumbs.join(" ")}</div>`;
         } else {
           const issueLinks = this.renderIssueLinks(ev.issue_keys || []);
-          if (issueLinks) lineageHtml = `<div class="perf-event-lineage">${issueLinks}</div>`;
+          if (issueLinks)
+            lineageHtml = `<div class="perf-event-lineage">${issueLinks}</div>`;
         }
 
         html += `
@@ -1019,11 +1380,16 @@ export class PerformanceTab extends BaseTab {
   private renderIssueHierarchy(): string {
     const h = this.state.issue_hierarchy;
     if (!h || !h.total_issues) {
-      return this.getEmptyStateHtml("--", "No issue data captured yet. Run daily collection to start tracking.");
+      return this.getEmptyStateHtml(
+        "--",
+        "No issue data captured yet. Run daily collection to start tracking.",
+      );
     }
 
     const strategies = Array.isArray(h.strategies) ? h.strategies : [];
-    const unattachedEpics = Array.isArray(h.unattached_epics) ? h.unattached_epics : [];
+    const unattachedEpics = Array.isArray(h.unattached_epics)
+      ? h.unattached_epics
+      : [];
     const uncategorized = Array.isArray(h.uncategorized) ? h.uncategorized : [];
 
     const cacheNote = h.cached
@@ -1032,8 +1398,8 @@ export class PerformanceTab extends BaseTab {
 
     let html = `<div class="perf-hierarchy">${cacheNote}`;
 
-    for (const strat of strategies) {
-      html += this.renderTreeNode(strat, 0, "strategy");
+    for (const strategy of strategies) {
+      html += this.renderTreeNode(strategy, 0, "strategy");
     }
     for (const epic of unattachedEpics) {
       html += this.renderTreeNode(epic, 0, "epic");
@@ -1049,7 +1415,11 @@ export class PerformanceTab extends BaseTab {
     return html;
   }
 
-  private renderTreeNode(node: IssueNode, depth: number, nodeType: string): string {
+  private renderTreeNode(
+    node: IssueNode,
+    depth: number,
+    nodeType: string,
+  ): string {
     if (!node) return "";
     const children = Array.isArray(node.children) ? node.children : [];
     const hasChildren = children.length > 0;
@@ -1059,15 +1429,17 @@ export class PerformanceTab extends BaseTab {
       : `<span class="perf-tree-toggle-spacer"></span>`;
 
     const typeIcon = this.getTypeIcon(nodeType);
-    const badge = nodeType === "strategy"
-      ? "perf-strategy-badge"
-      : nodeType === "epic"
-        ? "perf-epic-badge"
-        : "perf-issue-badge";
+    const badge =
+      nodeType === "strategy"
+        ? "perf-strategy-badge"
+        : nodeType === "epic"
+          ? "perf-epic-badge"
+          : "perf-issue-badge";
 
-    const keywords = node.keywords && node.keywords.length > 0
-      ? `<div class="perf-issue-tags">${node.keywords.map((k) => `<span class="perf-issue-tag">${this.escapeHtml(k)}</span>`).join("")}</div>`
-      : "";
+    const keywords =
+      node.keywords && node.keywords.length > 0
+        ? `<div class="perf-issue-tags">${node.keywords.map((k) => `<span class="perf-issue-tag">${this.escapeHtml(k)}</span>`).join("")}</div>`
+        : "";
 
     const summary = node.summary
       ? `<span class="perf-tree-summary">${this.escapeHtml(node.summary)}</span>`
@@ -1090,7 +1462,9 @@ export class PerformanceTab extends BaseTab {
     if (hasChildren) {
       html += `<div class="perf-tree-children" data-parent="${this.escapeHtml(node.key)}">`;
       for (const child of children) {
-        const childChildren = Array.isArray(child.children) ? child.children : [];
+        const childChildren = Array.isArray(child.children)
+          ? child.children
+          : [];
         const childType = childChildren.length > 0 ? "epic" : "issue";
         html += this.renderTreeNode(child, depth + 1, childType);
       }
@@ -1102,12 +1476,18 @@ export class PerformanceTab extends BaseTab {
 
   private getTypeIcon(type: string): string {
     switch (type) {
-      case "strategy": return "\u{1F3AF}";
-      case "epic": return "\u{1F4E6}";
-      case "story": return "\u{1F4D6}";
-      case "bug": return "\u{1F41B}";
-      case "task": return "\u{2705}";
-      default: return "\u{1F4CB}";
+      case "strategy":
+        return "\u{1F3AF}";
+      case "epic":
+        return "\u{1F4E6}";
+      case "story":
+        return "\u{1F4D6}";
+      case "bug":
+        return "\u{1F41B}";
+      case "task":
+        return "\u{2705}";
+      default:
+        return "\u{1F4CB}";
     }
   }
 
@@ -1118,17 +1498,19 @@ export class PerformanceTab extends BaseTab {
   private renderMindmap(): string {
     const h = this.state.issue_hierarchy;
     if (!h || !h.total_issues) {
-      return this.getEmptyStateHtml("--", "Issue mindmap will appear after data collection.");
+      return this.getEmptyStateHtml(
+        "--",
+        "Issue mindmap will appear after data collection.",
+      );
     }
 
     const strategies = Array.isArray(h.strategies) ? h.strategies : [];
-    const unattachedEpics = Array.isArray(h.unattached_epics) ? h.unattached_epics : [];
+    const unattachedEpics = Array.isArray(h.unattached_epics)
+      ? h.unattached_epics
+      : [];
     const uncatIssues = Array.isArray(h.uncategorized) ? h.uncategorized : [];
 
-    const groups: IssueNode[] = [
-      ...strategies,
-      ...unattachedEpics,
-    ];
+    const groups: IssueNode[] = [...strategies, ...unattachedEpics];
 
     if (groups.length === 0 && uncatIssues.length > 0) {
       groups.push({
@@ -1147,16 +1529,35 @@ export class PerformanceTab extends BaseTab {
     }
 
     // Dynamic canvas sizing based on content
-    const totalEpics = groups.reduce((s, g) => s + (g.children || []).length, 0);
-    const totalLeaf = groups.reduce((s, g) =>
-      s + (g.children || []).reduce((s2, c) => s2 + (c.children || []).length, 0), 0);
-    const canvas = Math.max(700, Math.min(1100, 500 + totalEpics * 50 + totalLeaf * 20));
+    const totalEpics = groups.reduce(
+      (s, g) => s + (g.children || []).length,
+      0,
+    );
+    const totalLeaf = groups.reduce(
+      (s, g) =>
+        s +
+        (g.children || []).reduce((s2, c) => s2 + (c.children || []).length, 0),
+      0,
+    );
+    const canvas = Math.max(
+      700,
+      Math.min(1100, 500 + totalEpics * 50 + totalLeaf * 20),
+    );
     const width = canvas;
     const height = canvas;
     const cx = width / 2;
     const cy = height / 2;
 
-    const colors = ["#3b82f6", "#8b5cf6", "#10b981", "#f59e0b", "#ef4444", "#ec4899", "#06b6d4", "#f97316"];
+    const colors = [
+      "#3b82f6",
+      "#8b5cf6",
+      "#10b981",
+      "#f59e0b",
+      "#ef4444",
+      "#ec4899",
+      "#06b6d4",
+      "#f97316",
+    ];
     let paths = "";
 
     // Center node -- prominent
@@ -1174,7 +1575,7 @@ export class PerformanceTab extends BaseTab {
     const angleStep = (2 * Math.PI) / groups.length;
     const stratRadius = Math.round(canvas * 0.22);
     const epicRadius = Math.round(canvas * 0.14);
-    const issueRadius = Math.round(canvas * 0.10);
+    const issueRadius = Math.round(canvas * 0.1);
     const maxEpics = 8;
     const maxIssues = 6;
 
@@ -1227,12 +1628,16 @@ export class PerformanceTab extends BaseTab {
           const issues = child.children || [];
           if (issues.length > 0) {
             const nIss = issues.length;
-            const issueSpan = Math.min(Math.PI * 0.9, Math.max(nIss * 0.45, 0.6));
+            const issueSpan = Math.min(
+              Math.PI * 0.9,
+              Math.max(nIss * 0.45, 0.6),
+            );
             const issueStep = issueSpan / Math.max(nIss - 1, 1);
             const issueStart = childAngle - issueSpan / 2;
 
             issues.slice(0, maxIssues).forEach((issue, ii) => {
-              const issueAngle = nIss === 1 ? childAngle : issueStart + ii * issueStep;
+              const issueAngle =
+                nIss === 1 ? childAngle : issueStart + ii * issueStep;
               const ix = ex + issueRadius * Math.cos(issueAngle);
               const iy = ey + issueRadius * Math.sin(issueAngle);
               const issueSz = Math.min(Math.max(issue.points / 6, 20), 28);
@@ -1288,17 +1693,32 @@ export class PerformanceTab extends BaseTab {
       {
         id: "technical_excellence",
         name: "Technical Excellence",
-        competencies: ["technical_contribution", "technical_knowledge", "creativity_innovation", "continuous_improvement"],
+        competencies: [
+          "technical_contribution",
+          "technical_knowledge",
+          "creativity_innovation",
+          "continuous_improvement",
+        ],
       },
       {
         id: "leadership_influence",
         name: "Leadership & Influence",
-        competencies: ["leadership", "collaboration", "mentorship", "speaking_publicity"],
+        competencies: [
+          "leadership",
+          "collaboration",
+          "mentorship",
+          "speaking_publicity",
+        ],
       },
       {
         id: "delivery_impact",
         name: "Delivery & Impact",
-        competencies: ["portfolio_impact", "planning_execution", "end_to_end_delivery", "opportunity_recognition"],
+        competencies: [
+          "portfolio_impact",
+          "planning_execution",
+          "end_to_end_delivery",
+          "opportunity_recognition",
+        ],
       },
     ];
 
@@ -1317,11 +1737,23 @@ export class PerformanceTab extends BaseTab {
     let startAngle = -90;
 
     metaCategories.forEach((cat) => {
-      const catValues = cat.competencies.map((c) => competencies[c]?.percentage || 0);
-      const catAvg = catValues.length > 0 ? Math.round(catValues.reduce((a, b) => a + b, 0) / catValues.length) : 0;
+      const catValues = cat.competencies.map(
+        (c) => competencies[c]?.percentage || 0,
+      );
+      const catAvg =
+        catValues.length > 0
+          ? Math.round(catValues.reduce((a, b) => a + b, 0) / catValues.length)
+          : 0;
       const catColor = this.getColorForPercentage(catAvg);
 
-      const catPath = this.arcPath(cx, cy, innerRadius, middleRadius, startAngle, categoryAngle - 2);
+      const catPath = this.arcPath(
+        cx,
+        cy,
+        innerRadius,
+        middleRadius,
+        startAngle,
+        categoryAngle - 2,
+      );
       paths += `
         <path d="${catPath}" fill="${catColor}" opacity="0.5" stroke="var(--bg-primary, #1a1a2e)" stroke-width="2">
           <title>${cat.name}: ${catAvg}%</title>
@@ -1334,7 +1766,14 @@ export class PerformanceTab extends BaseTab {
       cat.competencies.forEach((compId) => {
         const compPct = competencies[compId]?.percentage || 0;
         const compColor = this.getColorForPercentage(compPct);
-        const compPath = this.arcPath(cx, cy, middleRadius, outerRadius, compStart, compAngle - 1);
+        const compPath = this.arcPath(
+          cx,
+          cy,
+          middleRadius,
+          outerRadius,
+          compStart,
+          compAngle - 1,
+        );
 
         paths += `
           <path d="${compPath}" fill="${compColor}" opacity="0.8"
@@ -1358,7 +1797,14 @@ export class PerformanceTab extends BaseTab {
     `;
   }
 
-  private arcPath(cx: number, cy: number, innerR: number, outerR: number, startAngle: number, sweepAngle: number): string {
+  private arcPath(
+    cx: number,
+    cy: number,
+    innerR: number,
+    outerR: number,
+    startAngle: number,
+    sweepAngle: number,
+  ): string {
     const startRad = (startAngle * Math.PI) / 180;
     const endRad = ((startAngle + sweepAngle) * Math.PI) / 180;
 
@@ -1385,7 +1831,10 @@ export class PerformanceTab extends BaseTab {
   }
 
   private formatCompetencyName(id: string): string {
-    return id.split("_").map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+    return id
+      .split("_")
+      .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+      .join(" ");
   }
 
   // ============================================================
@@ -1393,10 +1842,15 @@ export class PerformanceTab extends BaseTab {
   // ============================================================
 
   private renderExpandableCompetencyBars(): string {
-    const sorted = Object.entries(this.state.competencies).sort((a, b) => b[1].percentage - a[1].percentage);
+    const sorted = Object.entries(this.state.competencies).sort(
+      (a, b) => b[1].percentage - a[1].percentage,
+    );
 
     if (sorted.length === 0) {
-      return this.getEmptyStateHtml("--", "No competency data yet. Run daily collection to start tracking.");
+      return this.getEmptyStateHtml(
+        "--",
+        "No competency data yet. Run daily collection to start tracking.",
+      );
     }
 
     // Group by category from meta
@@ -1416,7 +1870,12 @@ export class PerformanceTab extends BaseTab {
 
       for (const [id, score] of entries) {
         const color = this.getColorForPercentage(score.percentage);
-        const icon = score.percentage >= 80 ? "\u2713" : score.percentage < 50 ? "\u26A0" : "";
+        const icon =
+          score.percentage >= 80
+            ? "\u2713"
+            : score.percentage < 50
+              ? "\u26A0"
+              : "";
         const isExpanded = this.state.expanded_competency === id;
         const evidence = this.state.competency_evidence[id] || [];
         const meta = this.state.competency_meta[id];
@@ -1425,7 +1884,8 @@ export class PerformanceTab extends BaseTab {
         let expandedContent = "";
         if (isExpanded) {
           // Goal and description section
-          const goalHtml = meta ? `
+          const goalHtml = meta
+            ? `
             <div class="perf-comp-goal">
               <div class="perf-comp-goal-text">${this.escapeHtml(meta.goal)}</div>
               <div class="perf-comp-description">${this.escapeHtml(meta.description)}</div>
@@ -1433,17 +1893,19 @@ export class PerformanceTab extends BaseTab {
                 ${meta.points}/${meta.target} pts &middot; ${evidence.length} contributing events
               </div>
             </div>
-          ` : "";
+          `
+            : "";
 
           if (evidence.length > 0) {
             expandedContent = `
               ${goalHtml}
               <div class="perf-evidence-list">
-                ${evidence.map(ev => {
-                  const titleHtml = ev.url
-                    ? `<a href="${this.escapeHtml(ev.url)}" class="perf-event-link">${this.escapeHtml(ev.title)}</a>`
-                    : this.escapeHtml(ev.title);
-                  return `
+                ${evidence
+                  .map((ev) => {
+                    const titleHtml = ev.url
+                      ? `<a href="${this.escapeHtml(ev.url)}" class="perf-event-link">${this.escapeHtml(ev.title)}</a>`
+                      : this.escapeHtml(ev.title);
+                    return `
                     <div class="perf-evidence-card">
                       <div class="perf-evidence-card-top">
                         <span class="perf-source-badge perf-source-${this.escapeHtml(ev.source)}">${this.escapeHtml(ev.source)}</span>
@@ -1457,7 +1919,8 @@ export class PerformanceTab extends BaseTab {
                       </div>
                     </div>
                   `;
-                }).join("")}
+                  })
+                  .join("")}
               </div>
             `;
           } else {
@@ -1502,13 +1965,14 @@ export class PerformanceTab extends BaseTab {
   private renderGapsAlert(): string {
     if (this.state.gaps.length === 0) return "";
 
-    const gapItems = this.state.gaps.map((gap) => {
-      const pct = this.state.competencies[gap]?.percentage || 0;
-      const meta = this.state.competency_meta[gap];
-      const name = meta?.name || this.formatCompetencyName(gap);
-      const goal = meta?.goal || "";
-      const color = this.getColorForPercentage(pct);
-      return `
+    const gapItems = this.state.gaps
+      .map((gap) => {
+        const pct = this.state.competencies[gap]?.percentage || 0;
+        const meta = this.state.competency_meta[gap];
+        const name = meta?.name || this.formatCompetencyName(gap);
+        const goal = meta?.goal || "";
+        const color = this.getColorForPercentage(pct);
+        return `
         <div class="perf-gaps-item">
           <div class="perf-gaps-item-header">
             <span class="perf-gaps-item-name">${this.escapeHtml(name)}</span>
@@ -1517,7 +1981,8 @@ export class PerformanceTab extends BaseTab {
           ${goal ? `<div class="perf-gaps-item-goal">${this.escapeHtml(goal)}</div>` : ""}
         </div>
       `;
-    }).join("");
+      })
+      .join("");
 
     return `
       <div class="perf-gaps-alert">
@@ -1558,7 +2023,7 @@ export class PerformanceTab extends BaseTab {
         const name = meta?.name || this.formatCompetencyName(compId);
         const goal = gap.goal || meta?.goal || "";
         const description = gap.description || meta?.description || "";
-        const deficit = gap.deficit || (gap.target - gap.points);
+        const deficit = gap.deficit || gap.target - gap.points;
 
         html += `
           <div class="card perf-gap-card">
@@ -1578,17 +2043,21 @@ export class PerformanceTab extends BaseTab {
             <div class="perf-gap-card-suggestions">
               <div class="perf-gap-card-subtitle">Actions to close this gap:</div>
               <ul>
-                ${gap.suggestions.map(s => `<li>${this.escapeHtml(s)}</li>`).join("")}
+                ${gap.suggestions.map((s) => `<li>${this.escapeHtml(s)}</li>`).join("")}
               </ul>
             </div>
-            ${evidence.length > 0 ? `
+            ${
+              evidence.length > 0
+                ? `
               <div class="perf-gap-card-evidence">
                 <div class="perf-gap-card-subtitle">What you've done so far (${evidence.length}):</div>
-                ${evidence.slice(0, 3).map(ev => {
-                  const titleHtml = ev.url
-                    ? `<a href="${this.escapeHtml(ev.url)}" class="perf-gap-evidence-link">${this.escapeHtml(ev.title)}</a>`
-                    : this.escapeHtml(ev.title);
-                  return `
+                ${evidence
+                  .slice(0, 3)
+                  .map((ev) => {
+                    const titleHtml = ev.url
+                      ? `<a href="${this.escapeHtml(ev.url)}" class="perf-gap-evidence-link">${this.escapeHtml(ev.title)}</a>`
+                      : this.escapeHtml(ev.title);
+                    return `
                     <div class="perf-gap-evidence-item">
                       <span class="perf-gap-evidence-date">${this.escapeHtml(ev.date)}</span>
                       <span class="perf-gap-evidence-title">${titleHtml}</span>
@@ -1596,13 +2065,16 @@ export class PerformanceTab extends BaseTab {
                       ${this.renderIssueLinks(ev.issue_keys)}
                     </div>
                   `;
-                }).join("")}
+                  })
+                  .join("")}
               </div>
-            ` : `
+            `
+                : `
               <div class="perf-gap-card-no-evidence">
                 No activity recorded yet for this competency. Start with the suggestions above.
               </div>
-            `}
+            `
+            }
           </div>
         `;
       }
@@ -1623,14 +2095,18 @@ export class PerformanceTab extends BaseTab {
   private renderQuestions(): string {
     const questions = this.state.questions_summary;
     if (!questions || questions.length === 0) {
-      return this.getEmptyStateHtml("--", "Questions will appear after first data collection.");
+      return this.getEmptyStateHtml(
+        "--",
+        "Questions will appear after first data collection.",
+      );
     }
 
-    return questions.map((q) => {
-      const statusClass = q.has_summary ? "evaluated" : "pending";
-      const statusText = q.has_summary ? "Evaluated" : "Pending";
+    return questions
+      .map((q) => {
+        const statusClass = q.has_summary ? "evaluated" : "pending";
+        const statusText = q.has_summary ? "Evaluated" : "Pending";
 
-      return `
+        return `
         <div class="card perf-question-card" data-question-id="${this.escapeHtml(q.id)}">
           <div class="perf-question-header">
             <span class="perf-question-text">${this.escapeHtml(q.text)}</span>
@@ -1647,7 +2123,8 @@ export class PerformanceTab extends BaseTab {
           </div>
         </div>
       `;
-    }).join("");
+      })
+      .join("");
   }
 
   // ============================================================
@@ -1656,14 +2133,22 @@ export class PerformanceTab extends BaseTab {
 
   private renderHighlights(): string {
     if (this.state.highlights.length === 0) {
-      return this.getEmptyStateHtml("--", "Highlights will appear as you complete work.");
+      return this.getEmptyStateHtml(
+        "--",
+        "Highlights will appear as you complete work.",
+      );
     }
 
-    return this.state.highlights.slice(0, 5).map((h) => `
+    return this.state.highlights
+      .slice(0, 5)
+      .map(
+        (h) => `
       <div class="perf-highlight-item">
         <span>${this.escapeHtml(h)}</span>
       </div>
-    `).join("");
+    `,
+      )
+      .join("");
   }
 
   // ============================================================
@@ -1803,19 +2288,26 @@ export class PerformanceTab extends BaseTab {
   // Message Handling
   // ============================================================
 
-  async handleMessage(message: any): Promise<boolean> {
-    const msgType = message.command || message.type;
+  async handleMessage(message: unknown): Promise<boolean> {
+    if (!isRecord(message)) {
+      return false;
+    }
+    const msgType =
+      asOptionalString(message.command) || asOptionalString(message.type);
 
     switch (msgType) {
       case "performanceDataUpdate":
-        if (message.data) {
-          this.state = { ...this.state, ...message.data };
+        if (isRecord(message.data)) {
+          this.state = {
+            ...this.state,
+            ...parsePerformanceStatePatch(message.data),
+          };
         }
         this.notifyNeedsRender();
         return true;
 
       case "performanceAction":
-        await this.handlePerformanceAction(message.action, message);
+        await this.handlePerformanceAction(asString(message.action), message);
         return true;
 
       default:
@@ -1823,7 +2315,10 @@ export class PerformanceTab extends BaseTab {
     }
   }
 
-  private async handlePerformanceAction(action: string, message: any): Promise<void> {
+  private async handlePerformanceAction(
+    action: string,
+    message: Record<string, unknown>,
+  ): Promise<void> {
     logger.log(`Performance action: ${action}`);
 
     switch (action) {
@@ -1837,29 +2332,32 @@ export class PerformanceTab extends BaseTab {
         await this.exportReport();
         break;
       case "logActivity":
-        await this.logActivity(message.category, message.description);
+        await this.logActivity(
+          asString(message.category),
+          asString(message.description),
+        );
         break;
       case "evaluateAll":
         await this.evaluateAllQuestions();
         break;
       case "viewSummary":
-        await this.viewQuestionSummary(message.questionId);
+        await this.viewQuestionSummary(asString(message.questionId));
         break;
       case "addNote":
-        await this.addNoteToQuestion(message.questionId);
+        await this.addNoteToQuestion(asString(message.questionId));
         break;
       case "evaluate":
-        await this.evaluateQuestion(message.questionId);
+        await this.evaluateQuestion(asString(message.questionId));
         break;
       case "switchTab":
-        this.state.active_tab = message.key || "overview";
+        this.state.active_tab = asString(message.key) || "overview";
         this.notifyNeedsRender();
         break;
       case "refreshHierarchy":
         await this.refreshHierarchy();
         break;
       case "selectDay":
-        this.state.selected_date = message.date || null;
+        this.state.selected_date = asString(message.date) || null;
         this.state.day_detail = null;
         this.notifyNeedsRender();
         // Fetch day detail asynchronously
@@ -1878,31 +2376,35 @@ export class PerformanceTab extends BaseTab {
       case "nextMonth":
         this.navigateMonth(1);
         break;
-      case "toggleCompetency":
+      case "toggleCompetency": {
+        const key = asOptionalString(message.key) ?? null;
         this.state.expanded_competency =
-          this.state.expanded_competency === message.key ? null : message.key;
+          this.state.expanded_competency === key ? null : key;
         this.notifyNeedsRender();
         break;
-      case "openIssue":
-        if (message.key) {
-          const issueKey = message.key as string;
+      }
+      case "openIssue": {
+        const issueKey = asString(message.key);
+        if (issueKey) {
           // Open Jira issue in browser
-          const baseUrl = issueKey.startsWith("ANSTRAT-")
-            ? "https://issues.redhat.com/browse/"
-            : "https://issues.redhat.com/browse/";
+          const baseUrl = "https://issues.redhat.com/browse/";
           vscode.env.openExternal(vscode.Uri.parse(`${baseUrl}${issueKey}`));
         }
         break;
+      }
       // ---- Scoring Config Actions ----
       case "toggleScoringSettings":
-        this.state.scoring_config_expanded = !this.state.scoring_config_expanded;
+        this.state.scoring_config_expanded =
+          !this.state.scoring_config_expanded;
         this.notifyNeedsRender();
         break;
-      case "toggleScoringComp":
+      case "toggleScoringComp": {
+        const key = asOptionalString(message.key) ?? null;
         this.state.scoring_comp_expanded =
-          this.state.scoring_comp_expanded === message.key ? null : message.key;
+          this.state.scoring_comp_expanded === key ? null : key;
         this.notifyNeedsRender();
         break;
+      }
       case "saveScoringConfig":
         await this.saveScoringConfig();
         break;
@@ -1910,26 +2412,53 @@ export class PerformanceTab extends BaseTab {
         await this.resetScoringConfig();
         break;
       case "toggleEventType":
-        this.toggleScoringEventType(message.comp, message.value);
+        this.toggleScoringEventType(
+          asString(message.comp),
+          asString(message.value),
+        );
         break;
       case "removePhrase":
-        this.removeScoringTag("phrases", message.comp, message.value);
+        this.removeScoringTag(
+          "phrases",
+          asString(message.comp),
+          asString(message.value),
+        );
         break;
       case "removeKeyword":
-        this.removeScoringTag("keywords", message.comp, message.value);
+        this.removeScoringTag(
+          "keywords",
+          asString(message.comp),
+          asString(message.value),
+        );
         break;
       case "addPhrase":
-        this.addScoringTag("phrases", message.comp, message.value);
+        this.addScoringTag(
+          "phrases",
+          asString(message.comp),
+          asString(message.value),
+        );
         break;
       case "addKeyword":
-        this.addScoringTag("keywords", message.comp, message.value);
+        this.addScoringTag(
+          "keywords",
+          asString(message.comp),
+          asString(message.value),
+        );
         break;
-      case "updateScoringGlobal":
-        this.updateScoringGlobal(message.field, message.value);
+      case "updateScoringGlobal": {
+        const globalValue = asOptionalNumber(message.value);
+        if (globalValue !== undefined) {
+          this.updateScoringGlobal(asString(message.field), globalValue);
+        }
         break;
-      case "updateCompBasePoints":
-        this.updateCompBasePoints(message.comp, message.value);
+      }
+      case "updateCompBasePoints": {
+        const basePoints = asOptionalNumber(message.value);
+        if (basePoints !== undefined) {
+          this.updateCompBasePoints(asString(message.comp), basePoints);
+        }
         break;
+      }
       default:
         logger.warn(`Unknown performance action: ${action}`);
     }
@@ -1942,8 +2471,14 @@ export class PerformanceTab extends BaseTab {
   private navigateMonth(delta: number): void {
     let newMonth = this.state.calendar_month + delta;
     let newYear = this.state.calendar_year;
-    if (newMonth < 0) { newMonth = 11; newYear--; }
-    if (newMonth > 11) { newMonth = 0; newYear++; }
+    if (newMonth < 0) {
+      newMonth = 11;
+      newYear--;
+    }
+    if (newMonth > 11) {
+      newMonth = 0;
+      newYear++;
+    }
 
     const quarter = Math.floor(this.state.calendar_month / 3);
     const qStart = quarter * 3;
@@ -1958,15 +2493,17 @@ export class PerformanceTab extends BaseTab {
   private async loadDayDetail(dateStr: string): Promise<void> {
     try {
       const result = await dbus.stats_getDayDetail(dateStr);
-      if (result.success && result.data) {
-        const raw = result.data as any;
+      if (result.success && isRecord(result.data)) {
+        const raw = result.data;
         this.state.day_detail = {
-          date: raw.date || dateStr,
-          events: Array.isArray(raw.events) ? raw.events : [],
-          daily_points: raw.daily_points || {},
-          daily_total: raw.daily_total || 0,
-          category_points: raw.category_points || {},
-          has_data: raw.has_data || false,
+          date: asString(raw.date, dateStr),
+          events: Array.isArray(raw.events)
+            ? raw.events.filter(isDayEvent)
+            : [],
+          daily_points: parseNumberRecord(raw.daily_points),
+          daily_total: asNumber(raw.daily_total),
+          category_points: parseNumberRecord(raw.category_points),
+          has_data: asBoolean(raw.has_data),
         };
         this.notifyNeedsRender();
       }
@@ -1976,46 +2513,55 @@ export class PerformanceTab extends BaseTab {
   }
 
   private async refreshHierarchy(): Promise<void> {
-    vscode.window.showInformationMessage("Refreshing issue hierarchy from Jira...");
+    vscode.window.showInformationMessage(
+      "Refreshing issue hierarchy from Jira...",
+    );
     try {
       const result = await dbus.stats_getIssueHierarchy(true);
       if (result.success && result.data) {
-        const raw = result.data as any;
-        this.state.issue_hierarchy = {
-          strategies: Array.isArray(raw.strategies) ? raw.strategies : [],
-          unattached_epics: Array.isArray(raw.unattached_epics) ? raw.unattached_epics : [],
-          uncategorized: Array.isArray(raw.uncategorized) ? raw.uncategorized : [],
-          total_issues: raw.total_issues || 0,
-          cached: raw.cached || false,
-        };
+        this.state.issue_hierarchy = parseIssueHierarchy(result.data);
         vscode.window.showInformationMessage("Issue hierarchy refreshed");
         this.notifyNeedsRender();
       } else {
-        vscode.window.showErrorMessage(`Failed to refresh hierarchy: ${result.error}`);
+        vscode.window.showErrorMessage(
+          `Failed to refresh hierarchy: ${result.error}`,
+        );
       }
     } catch (error) {
-      vscode.window.showErrorMessage(`Error refreshing hierarchy: ${error instanceof Error ? error.message : String(error)}`);
+      vscode.window.showErrorMessage(
+        `Error refreshing hierarchy: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
   private async collectDailyData(): Promise<void> {
-    vscode.window.showInformationMessage("Collecting today's performance data...");
+    vscode.window.showInformationMessage(
+      "Collecting today's performance data...",
+    );
     try {
       const result = await dbus.stats_collectDaily();
       if (result.success) {
-        const data = result.data as any;
-        vscode.window.showInformationMessage(`Daily data collected: ${data?.event_count || 0} events, ${data?.daily_total || 0} points`);
+        const data = asRecord(result.data);
+        vscode.window.showInformationMessage(
+          `Daily data collected: ${asNumber(data.event_count)} events, ${asNumber(data.daily_total)} points`,
+        );
         await this.refresh();
       } else {
-        vscode.window.showErrorMessage(`Failed to collect data: ${result.error}`);
+        vscode.window.showErrorMessage(
+          `Failed to collect data: ${result.error}`,
+        );
       }
     } catch (error) {
-      vscode.window.showErrorMessage(`Error collecting data: ${error instanceof Error ? error.message : String(error)}`);
+      vscode.window.showErrorMessage(
+        `Error collecting data: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
   private async backfillAll(): Promise<void> {
-    vscode.window.showInformationMessage("Re-collecting all quarter data (Jira, GitLab, emails)...");
+    vscode.window.showInformationMessage(
+      "Re-collecting all quarter data (Jira, GitLab, emails)...",
+    );
     try {
       const [daysResult, emailsResult] = await Promise.all([
         dbus.stats_backfill(),
@@ -2024,35 +2570,47 @@ export class PerformanceTab extends BaseTab {
 
       const parts: string[] = [];
       if (daysResult.success) {
-        const d = daysResult.data as any;
-        parts.push(`${d?.days_processed || 0} days re-collected`);
+        const d = asRecord(daysResult.data);
+        parts.push(`${asNumber(d.days_processed)} days re-collected`);
       } else {
         parts.push(`days failed: ${daysResult.error}`);
       }
       if (emailsResult.success) {
-        const e = emailsResult.data as any;
-        const total = (e?.total_new || 0) + (e?.total_skipped || 0);
-        parts.push(`${total} emails (${e?.total_new || 0} new)`);
+        const e = asRecord(emailsResult.data);
+        const totalNew = asNumber(e.total_new);
+        const totalSkipped = asNumber(e.total_skipped);
+        const total = totalNew + totalSkipped;
+        parts.push(`${total} emails (${totalNew} new)`);
       } else {
         parts.push(`emails failed: ${emailsResult.error}`);
       }
 
-      vscode.window.showInformationMessage(`Backfill complete: ${parts.join(", ")}`);
+      vscode.window.showInformationMessage(
+        `Backfill complete: ${parts.join(", ")}`,
+      );
       await this.refresh();
     } catch (error) {
-      vscode.window.showErrorMessage(`Error backfilling: ${error instanceof Error ? error.message : String(error)}`);
+      vscode.window.showErrorMessage(
+        `Error backfilling: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
   private async exportReport(): Promise<void> {
-    vscode.window.showInformationMessage("Generating PDF report... this may take a moment.");
+    vscode.window.showInformationMessage(
+      "Generating PDF report... this may take a moment.",
+    );
     try {
       const result = await dbus.stats_exportReport("pdf");
       if (result.success && result.data) {
-        const data = result.data as any;
-        if (data.path) {
-          vscode.window.showInformationMessage(`PDF report exported to: ${data.path}`);
-          const fileUri = vscode.Uri.file(data.path);
+        const reportPath = isRecord(result.data)
+          ? asString(result.data.path)
+          : "";
+        if (reportPath) {
+          vscode.window.showInformationMessage(
+            `PDF report exported to: ${reportPath}`,
+          );
+          const fileUri = vscode.Uri.file(reportPath);
           await vscode.env.openExternal(fileUri);
         } else {
           vscode.window.showInformationMessage("Report exported successfully");
@@ -2061,11 +2619,16 @@ export class PerformanceTab extends BaseTab {
         vscode.window.showErrorMessage(`Failed to export: ${result.error}`);
       }
     } catch (error) {
-      vscode.window.showErrorMessage(`Error exporting: ${error instanceof Error ? error.message : String(error)}`);
+      vscode.window.showErrorMessage(
+        `Error exporting: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
-  private async logActivity(category: string, description: string): Promise<void> {
+  private async logActivity(
+    category: string,
+    description: string,
+  ): Promise<void> {
     if (!description) {
       vscode.window.showWarningMessage("Please enter a description");
       return;
@@ -2076,10 +2639,14 @@ export class PerformanceTab extends BaseTab {
         vscode.window.showInformationMessage(`Activity logged: ${category}`);
         await this.refresh();
       } else {
-        vscode.window.showErrorMessage(`Failed to log activity: ${result.error}`);
+        vscode.window.showErrorMessage(
+          `Failed to log activity: ${result.error}`,
+        );
       }
     } catch (error) {
-      vscode.window.showErrorMessage(`Error logging activity: ${error instanceof Error ? error.message : String(error)}`);
+      vscode.window.showErrorMessage(
+        `Error logging activity: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
@@ -2094,7 +2661,9 @@ export class PerformanceTab extends BaseTab {
         vscode.window.showErrorMessage(`Failed to evaluate: ${result.error}`);
       }
     } catch (error) {
-      vscode.window.showErrorMessage(`Error evaluating: ${error instanceof Error ? error.message : String(error)}`);
+      vscode.window.showErrorMessage(
+        `Error evaluating: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
@@ -2103,14 +2672,18 @@ export class PerformanceTab extends BaseTab {
     try {
       const result = await dbus.stats_getQuestionSummary(questionId);
       if (result.success && result.data) {
-        const data = result.data as any;
-        const summary = data.summary || "No summary available";
+        const data = asRecord(result.data);
+        const summary = asString(data.summary) || "No summary available";
         vscode.window.showInformationMessage(summary, { modal: true });
       } else {
-        vscode.window.showErrorMessage(`Failed to get summary: ${result.error}`);
+        vscode.window.showErrorMessage(
+          `Failed to get summary: ${result.error}`,
+        );
       }
     } catch (error) {
-      vscode.window.showErrorMessage(`Error getting summary: ${error instanceof Error ? error.message : String(error)}`);
+      vscode.window.showErrorMessage(
+        `Error getting summary: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
@@ -2130,13 +2703,17 @@ export class PerformanceTab extends BaseTab {
         vscode.window.showErrorMessage(`Failed to add note: ${result.error}`);
       }
     } catch (error) {
-      vscode.window.showErrorMessage(`Error adding note: ${error instanceof Error ? error.message : String(error)}`);
+      vscode.window.showErrorMessage(
+        `Error adding note: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
   private async evaluateQuestion(questionId: string): Promise<void> {
     if (!questionId) return;
-    vscode.window.showInformationMessage(`Evaluating question ${questionId}...`);
+    vscode.window.showInformationMessage(
+      `Evaluating question ${questionId}...`,
+    );
     try {
       const result = await dbus.stats_evaluateQuestion(questionId);
       if (result.success) {
@@ -2146,7 +2723,9 @@ export class PerformanceTab extends BaseTab {
         vscode.window.showErrorMessage(`Failed to evaluate: ${result.error}`);
       }
     } catch (error) {
-      vscode.window.showErrorMessage(`Error evaluating: ${error instanceof Error ? error.message : String(error)}`);
+      vscode.window.showErrorMessage(
+        `Error evaluating: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
@@ -2156,7 +2735,19 @@ export class PerformanceTab extends BaseTab {
 
   private updateScoringGlobal(field: string, value: number): void {
     if (!this.state.scoring_config || !field) return;
-    (this.state.scoring_config as any)[field] = value;
+    switch (field) {
+      case "min_signals":
+        this.state.scoring_config.min_signals = value;
+        break;
+      case "daily_cap":
+        this.state.scoring_config.daily_cap = value;
+        break;
+      case "target_per_competency":
+        this.state.scoring_config.target_per_competency = value;
+        break;
+      default:
+        logger.warn(`Unknown scoring global field: ${field}`);
+    }
   }
 
   private updateCompBasePoints(compId: string, value: number): void {
@@ -2165,7 +2756,8 @@ export class PerformanceTab extends BaseTab {
   }
 
   private toggleScoringEventType(compId: string, eventType: string): void {
-    if (!this.state.scoring_config?.competencies?.[compId] || !eventType) return;
+    if (!this.state.scoring_config?.competencies?.[compId] || !eventType)
+      return;
     const comp = this.state.scoring_config.competencies[compId];
     const idx = comp.event_types.indexOf(eventType);
     if (idx >= 0) {
@@ -2176,7 +2768,11 @@ export class PerformanceTab extends BaseTab {
     this.notifyNeedsRender();
   }
 
-  private removeScoringTag(field: "phrases" | "keywords", compId: string, value: string): void {
+  private removeScoringTag(
+    field: "phrases" | "keywords",
+    compId: string,
+    value: string,
+  ): void {
     if (!this.state.scoring_config?.competencies?.[compId] || !value) return;
     const arr = this.state.scoring_config.competencies[compId][field];
     const idx = arr.indexOf(value);
@@ -2186,7 +2782,11 @@ export class PerformanceTab extends BaseTab {
     }
   }
 
-  private addScoringTag(field: "phrases" | "keywords", compId: string, value: string): void {
+  private addScoringTag(
+    field: "phrases" | "keywords",
+    compId: string,
+    value: string,
+  ): void {
     if (!this.state.scoring_config?.competencies?.[compId] || !value) return;
     const arr = this.state.scoring_config.competencies[compId][field];
     if (!arr.includes(value)) {
@@ -2197,7 +2797,9 @@ export class PerformanceTab extends BaseTab {
 
   private async saveScoringConfig(): Promise<void> {
     if (!this.state.scoring_config) return;
-    vscode.window.showInformationMessage("Saving scoring config and re-evaluating...");
+    vscode.window.showInformationMessage(
+      "Saving scoring config and re-evaluating...",
+    );
     try {
       const cfg = this.state.scoring_config;
       const payload: Record<string, unknown> = {
@@ -2216,29 +2818,41 @@ export class PerformanceTab extends BaseTab {
       }
       const result = await dbus.stats_setScoringConfig(payload);
       if (result.success) {
-        const re = (result.data as any)?.re_evaluated || 0;
-        vscode.window.showInformationMessage(`Config saved. ${re} days re-evaluated.`);
+        const re = asNumber(asRecord(result.data).re_evaluated);
+        vscode.window.showInformationMessage(
+          `Config saved. ${re} days re-evaluated.`,
+        );
         await this.refreshPreservingUIState();
       } else {
-        vscode.window.showErrorMessage(`Failed to save config: ${result.error}`);
+        vscode.window.showErrorMessage(
+          `Failed to save config: ${result.error}`,
+        );
       }
     } catch (error) {
-      vscode.window.showErrorMessage(`Error saving config: ${error instanceof Error ? error.message : String(error)}`);
+      vscode.window.showErrorMessage(
+        `Error saving config: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
   private async resetScoringConfig(): Promise<void> {
-    vscode.window.showInformationMessage("Resetting scoring config to defaults...");
+    vscode.window.showInformationMessage(
+      "Resetting scoring config to defaults...",
+    );
     try {
       const result = await dbus.stats_resetScoringConfig();
       if (result.success) {
-        vscode.window.showInformationMessage("Config reset to defaults. Scores re-evaluated.");
+        vscode.window.showInformationMessage(
+          "Config reset to defaults. Scores re-evaluated.",
+        );
         await this.refreshPreservingUIState();
       } else {
         vscode.window.showErrorMessage(`Failed to reset: ${result.error}`);
       }
     } catch (error) {
-      vscode.window.showErrorMessage(`Error resetting: ${error instanceof Error ? error.message : String(error)}`);
+      vscode.window.showErrorMessage(
+        `Error resetting: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
