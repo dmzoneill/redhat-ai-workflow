@@ -12,12 +12,14 @@ Requirements:
 
 import argparse
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN
+from pptx.presentation import Presentation as PptxPresentation
 from pptx.util import Inches, Pt
 
 
@@ -45,7 +47,7 @@ def parse_markdown(md_content: str) -> list[Slide]:
     slides = []
     current_slide = None
     in_code_block = False
-    code_content = []
+    code_content: list[str] = []
     in_speaker_notes = False
 
     lines = md_content.split("\n")
@@ -58,11 +60,7 @@ def parse_markdown(md_content: str) -> list[Slide]:
         if line.startswith("# AI Workflow Engineer Onboarding Slides"):
             i += 1
             continue
-        if (
-            line.startswith("> **Purpose**")
-            or line.startswith("> **Duration**")
-            or line.startswith("> **Audience**")
-        ):
+        if line.startswith(("> **Purpose**", "> **Duration**", "> **Audience**")):
             i += 1
             continue
 
@@ -81,16 +79,12 @@ def parse_markdown(md_content: str) -> list[Slide]:
         if part_match:
             if current_slide:
                 slides.append(current_slide)
-            current_slide = Slide(
-                title=part_match.group(1).strip(), slide_type="section"
-            )
+            current_slide = Slide(title=part_match.group(1).strip(), slide_type="section")
             i += 1
             continue
 
         # Skip appendix and tips sections
-        if line.startswith("## Appendix") or line.startswith(
-            "## Tips for Google Slides"
-        ):
+        if line.startswith(("## Appendix", "## Tips for Google Slides")):
             break
 
         # Skip horizontal rules
@@ -107,9 +101,7 @@ def parse_markdown(md_content: str) -> list[Slide]:
             if in_code_block:
                 # End of code block
                 if code_content:
-                    current_slide.content.append(
-                        {"type": "code", "content": "\n".join(code_content)}
-                    )
+                    current_slide.content.append({"type": "code", "content": "\n".join(code_content)})
                 code_content = []
                 in_code_block = False
             else:
@@ -124,9 +116,7 @@ def parse_markdown(md_content: str) -> list[Slide]:
             continue
 
         # Speaker notes
-        if line.startswith("> **Speaker Notes**:") or line.startswith(
-            "> Speaker Notes:"
-        ):
+        if line.startswith(("> **Speaker Notes**:", "> Speaker Notes:")):
             in_speaker_notes = True
             notes_text = line.split(":", 1)[1].strip() if ":" in line else ""
             current_slide.speaker_notes = notes_text
@@ -152,13 +142,11 @@ def parse_markdown(md_content: str) -> list[Slide]:
             continue
 
         # Key points / bullet lists
-        if line.startswith("- ") or line.startswith("* "):
+        if line.startswith(("- ", "* ")):
             bullet_text = line[2:].strip()
             # Clean up markdown formatting
             bullet_text = re.sub(r"\*\*(.+?)\*\*", r"\1", bullet_text)  # Remove bold
-            bullet_text = re.sub(
-                r"\[(.+?)\]\(.+?\)", r"\1", bullet_text
-            )  # Remove links
+            bullet_text = re.sub(r"\[(.+?)\]\(.+?\)", r"\1", bullet_text)  # Remove links
             current_slide.content.append({"type": "bullet", "content": bullet_text})
             i += 1
             continue
@@ -191,9 +179,7 @@ def parse_markdown(md_content: str) -> list[Slide]:
             if len(parts) == 2:
                 header = parts[0].strip("*").strip()
                 content = parts[1].strip()
-                current_slide.content.append(
-                    {"type": "header", "content": f"{header}: {content}"}
-                )
+                current_slide.content.append({"type": "header", "content": f"{header}: {content}"})
             i += 1
             continue
 
@@ -206,162 +192,141 @@ def parse_markdown(md_content: str) -> list[Slide]:
     return slides
 
 
+TITLE_COLOR = RgbColor(99, 102, 241)  # Indigo-500
+ACCENT_COLOR = RgbColor(139, 92, 246)  # Purple-500
+TEXT_COLOR = RgbColor(31, 41, 55)  # Gray-800
+
+
+def resolve_workspace_path(path: Path, base_dir: Path | None = None) -> Path:
+    """Resolve a CLI path and verify it stays inside base_dir (defaults to cwd)."""
+    allowed_root = (base_dir or Path.cwd()).resolve()
+    candidate = path if path.is_absolute() else (allowed_root / path)
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(allowed_root):
+        raise ValueError(f"Path {path} must reside within {allowed_root}")
+    return resolved
+
+
+def _add_section_slide(prs: PptxPresentation, slide_data: Slide) -> None:
+    """Render a section divider slide."""
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    shape = slide.shapes.add_shape(
+        MSO_SHAPE.RECTANGLE,
+        Inches(0),
+        Inches(0),
+        prs.slide_width,
+        prs.slide_height,
+    )
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = TITLE_COLOR
+    shape.line.fill.background()
+
+    title_box = slide.shapes.add_textbox(Inches(0.5), Inches(2.5), Inches(12.333), Inches(2))
+    tf = title_box.text_frame
+    tf.word_wrap = True
+    p = tf.paragraphs[0]
+    p.text = slide_data.title
+    p.font.size = Pt(54)
+    p.font.bold = True
+    p.font.color.rgb = RgbColor(255, 255, 255)
+    p.alignment = PP_ALIGN.CENTER
+
+
+def _append_content_item(tf, item: dict, is_first: bool) -> None:
+    """Append a single parsed content item to a slide text frame."""
+    p = tf.paragraphs[0] if is_first else tf.add_paragraph()
+    item_type = item["type"]
+
+    if item_type == "bullet":
+        p.text = f"• {item['content']}"
+        p.font.size = Pt(18)
+        p.font.color.rgb = TEXT_COLOR
+        p.space_after = Pt(8)
+    elif item_type == "header":
+        p.text = item["content"]
+        p.font.size = Pt(20)
+        p.font.bold = True
+        p.font.color.rgb = ACCENT_COLOR
+        p.space_before = Pt(12)
+        p.space_after = Pt(4)
+    elif item_type == "code":
+        raw_lines = item["content"].split("\n")
+        code_lines = raw_lines[:8]
+        if len(raw_lines) > 8:
+            code_lines.append("...")
+        p.text = "\n".join(code_lines)
+        p.font.size = Pt(12)
+        p.font.name = "Courier New"
+        p.font.color.rgb = TEXT_COLOR
+        p.space_before = Pt(8)
+    elif item_type == "table":
+        rows = item["content"]
+        if rows:
+            p.text = " | ".join(rows[0])
+            p.font.size = Pt(14)
+            p.font.bold = True
+            p.font.color.rgb = ACCENT_COLOR
+            p.space_before = Pt(8)
+            for row in rows[1:]:
+                row_p = tf.add_paragraph()
+                row_p.text = " | ".join(row)
+                row_p.font.size = Pt(14)
+                row_p.font.color.rgb = TEXT_COLOR
+
+
+def _add_content_slide(prs: PptxPresentation, slide_data: Slide) -> None:
+    """Render a standard content slide with optional subtitle and notes."""
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+
+    title_box = slide.shapes.add_textbox(Inches(0.5), Inches(0.3), Inches(12.333), Inches(0.8))
+    tf = title_box.text_frame
+    tf.word_wrap = True
+    p = tf.paragraphs[0]
+    p.text = slide_data.title
+    p.font.size = Pt(36)
+    p.font.bold = True
+    p.font.color.rgb = TITLE_COLOR
+
+    y_offset = Inches(1.2)
+    if slide_data.subtitle:
+        sub_box = slide.shapes.add_textbox(Inches(0.5), Inches(1.1), Inches(12.333), Inches(0.5))
+        sub_p = sub_box.text_frame.paragraphs[0]
+        sub_p.text = slide_data.subtitle
+        sub_p.font.size = Pt(20)
+        sub_p.font.color.rgb = TEXT_COLOR
+        y_offset = Inches(1.7)
+
+    content_box = slide.shapes.add_textbox(Inches(0.5), y_offset, Inches(12.333), Inches(5.5))
+    content_tf = content_box.text_frame
+    content_tf.word_wrap = True
+    for idx, item in enumerate(slide_data.content):
+        _append_content_item(content_tf, item, is_first=idx == 0)
+
+    if slide_data.speaker_notes:
+        notes_tf = slide.notes_slide.notes_text_frame
+        notes_tf.text = slide_data.speaker_notes
+
+
 def create_presentation(slides: list[Slide], output_path: Path) -> None:
     """Create PowerPoint presentation from slides."""
     prs = Presentation()
-
-    # Set slide dimensions (16:9)
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
 
-    # Color scheme (purple/indigo theme)
-    TITLE_COLOR = RgbColor(99, 102, 241)  # Indigo-500
-    ACCENT_COLOR = RgbColor(139, 92, 246)  # Purple-500
-    TEXT_COLOR = RgbColor(31, 41, 55)  # Gray-800
-    LIGHT_BG = RgbColor(243, 244, 246)  # Gray-100  # noqa: F841
-    CODE_BG = RgbColor(249, 250, 251)  # Gray-50  # noqa: F841
-
     for slide_data in slides:
         if slide_data.slide_type == "section":
-            # Section divider slide
-            slide_layout = prs.slide_layouts[6]  # Blank
-            slide = prs.slides.add_slide(slide_layout)
-
-            # Add background shape
-            shape = slide.shapes.add_shape(
-                MSO_SHAPE.RECTANGLE,
-                Inches(0),
-                Inches(0),
-                prs.slide_width,
-                prs.slide_height,
-            )
-            shape.fill.solid()
-            shape.fill.fore_color.rgb = TITLE_COLOR
-            shape.line.fill.background()
-
-            # Add title
-            title_box = slide.shapes.add_textbox(
-                Inches(0.5), Inches(2.5), Inches(12.333), Inches(2)
-            )
-            tf = title_box.text_frame
-            tf.word_wrap = True
-            p = tf.paragraphs[0]
-            p.text = slide_data.title
-            p.font.size = Pt(54)
-            p.font.bold = True
-            p.font.color.rgb = RgbColor(255, 255, 255)
-            p.alignment = PP_ALIGN.CENTER
-
+            _add_section_slide(prs, slide_data)
         else:
-            # Content slide
-            slide_layout = prs.slide_layouts[6]  # Blank
-            slide = prs.slides.add_slide(slide_layout)
+            _add_content_slide(prs, slide_data)
 
-            # Title
-            title_box = slide.shapes.add_textbox(
-                Inches(0.5), Inches(0.3), Inches(12.333), Inches(0.8)
-            )
-            tf = title_box.text_frame
-            tf.word_wrap = True
-            p = tf.paragraphs[0]
-            p.text = slide_data.title
-            p.font.size = Pt(36)
-            p.font.bold = True
-            p.font.color.rgb = TITLE_COLOR
-
-            # Subtitle if present
-            y_offset = Inches(1.2)
-            if slide_data.subtitle:
-                sub_box = slide.shapes.add_textbox(
-                    Inches(0.5), Inches(1.1), Inches(12.333), Inches(0.5)
-                )
-                tf = sub_box.text_frame
-                p = tf.paragraphs[0]
-                p.text = slide_data.subtitle
-                p.font.size = Pt(20)
-                p.font.color.rgb = TEXT_COLOR
-                y_offset = Inches(1.7)
-
-            # Content
-            content_box = slide.shapes.add_textbox(
-                Inches(0.5), y_offset, Inches(12.333), Inches(5.5)
-            )
-            tf = content_box.text_frame
-            tf.word_wrap = True
-
-            para_index = [0]  # mutable counter so nested fn can update it
-
-            def _next_para(text_frame, _idx=para_index):
-                """Get the next paragraph, reusing the first one."""
-                if _idx[0] == 0:
-                    _idx[0] += 1
-                    return text_frame.paragraphs[0]
-                return text_frame.add_paragraph()
-
-            for item in slide_data.content:
-                if item["type"] == "bullet":
-                    p = _next_para(tf)
-                    p.text = f"• {item['content']}"
-                    p.font.size = Pt(18)
-                    p.font.color.rgb = TEXT_COLOR
-                    p.space_after = Pt(8)
-
-                elif item["type"] == "header":
-                    p = _next_para(tf)
-                    p.text = item["content"]
-                    p.font.size = Pt(20)
-                    p.font.bold = True
-                    p.font.color.rgb = ACCENT_COLOR
-                    p.space_before = Pt(12)
-                    p.space_after = Pt(4)
-
-                elif item["type"] == "code":
-                    p = _next_para(tf)
-                    # Truncate long code blocks
-                    code_lines = item["content"].split("\n")[:8]
-                    if len(item["content"].split("\n")) > 8:
-                        code_lines.append("...")
-                    p.text = "\n".join(code_lines)
-                    p.font.size = Pt(12)
-                    p.font.name = "Courier New"
-                    p.font.color.rgb = TEXT_COLOR
-                    p.space_before = Pt(8)
-
-                elif item["type"] == "table":
-                    # Convert table to text representation
-                    rows = item["content"]
-                    if rows:
-                        # Header row
-                        p = _next_para(tf)
-                        header = " | ".join(rows[0])
-                        p.text = header
-                        p.font.size = Pt(14)
-                        p.font.bold = True
-                        p.font.color.rgb = ACCENT_COLOR
-                        p.space_before = Pt(8)
-
-                        # Data rows
-                        for row in rows[1:]:
-                            p = tf.add_paragraph()
-                            p.text = " | ".join(row)
-                            p.font.size = Pt(14)
-                            p.font.color.rgb = TEXT_COLOR
-
-            # Speaker notes
-            if slide_data.speaker_notes:
-                notes_slide = slide.notes_slide
-                notes_tf = notes_slide.notes_text_frame
-                notes_tf.text = slide_data.speaker_notes
-
-    prs.save(output_path)
+    prs.save(str(output_path))
     print(f"✅ Created presentation: {output_path}")
     print(f"   Slides: {len(slides)}")
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Generate PowerPoint slides from markdown outline"
-    )
+def main() -> int:
+    """CLI entry point for generating a PPTX deck from markdown."""
+    parser = argparse.ArgumentParser(description="Generate PowerPoint slides from markdown outline")
     parser.add_argument("input_file", type=Path, help="Path to markdown outline file")
     parser.add_argument(
         "-o",
@@ -373,28 +338,24 @@ def main():
 
     args = parser.parse_args()
 
-    if not args.input_file.exists():
-        print(f"❌ Error: Input file not found: {args.input_file}")
+    input_path = resolve_workspace_path(args.input_file)
+    if not input_path.exists():
+        print(f"❌ Error: Input file not found: {input_path}")
         return 1
 
-    # Default output path
-    if args.output is None:
-        args.output = args.input_file.with_suffix(".pptx")
+    output_path = resolve_workspace_path(args.output if args.output is not None else input_path.with_suffix(".pptx"))
 
-    # Read markdown
-    md_content = args.input_file.read_text()
+    md_content = input_path.read_text(encoding="utf-8")
 
-    # Parse slides
-    print(f"📖 Parsing: {args.input_file}")
+    print(f"📖 Parsing: {input_path}")
     slides = parse_markdown(md_content)
     print(f"   Found {len(slides)} slides")
 
-    # Generate presentation
     print("🎨 Generating presentation...")
-    create_presentation(slides, args.output)
+    create_presentation(slides, output_path)
 
     return 0
 
 
 if __name__ == "__main__":
-    exit(main())
+    sys.exit(main())
