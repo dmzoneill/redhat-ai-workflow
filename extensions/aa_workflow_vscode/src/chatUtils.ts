@@ -84,10 +84,8 @@ export function getYdotoolSocketPath(
   if (env.YDOTOOL_SOCKET) {
     return env.YDOTOOL_SOCKET;
   }
-  if (env.XDG_RUNTIME_DIR) {
-    return path.join(env.XDG_RUNTIME_DIR, ".ydotool_socket");
-  }
-  return path.join(homeDir, ".ydotool_socket");
+  const baseDir = (env.XDG_RUNTIME_DIR || homeDir).replace(/\/+$/, "");
+  return `${baseDir}/.ydotool_socket`;
 }
 
 export function resolveSqlite3Path(

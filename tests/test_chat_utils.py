@@ -15,8 +15,7 @@ CHAT_UTILS_SRC = REPO_ROOT / "extensions" / "aa_workflow_vscode" / "src" / "chat
 
 def _run_chat_utils_probe(tmp_path: Path, script_body: str) -> dict[str, object]:
     """Stage chatUtils.ts with shimmed vscode/logger modules and run a Node probe."""
-    node_bin = shutil.which("node")
-    if node_bin is None:
+    if shutil.which("node") is None:
         pytest.skip("node executable not available")
 
     stage_dir = tmp_path / "stage"
@@ -50,7 +49,8 @@ def _run_chat_utils_probe(tmp_path: Path, script_body: str) -> dict[str, object]
     )
 
     proc = subprocess.run(
-        [node_bin, "--experimental-strip-types", str(runner)],
+        ["node", "--experimental-strip-types", "runner.ts"],
+        cwd=stage_dir,
         capture_output=True,
         text=True,
         check=True,
