@@ -46,21 +46,31 @@ def _run_node_probe(tmp_path: Path, script_body: str) -> dict[str, object]:
 
 
 def test_resolve_python3_and_sqlite3_paths(tmp_path: Path) -> None:
-    """Verify resolvePython3Path and resolveSqlite3Path return trusted absolute paths (S4036)."""
+    """Verify venv/uv python3 precedence, trusted system fallback, and sqlite3 resolution (S4036)."""
     result = _run_node_probe(
         tmp_path,
         """
 import { resolvePython3Path, resolveSqlite3Path } from "./commandCenterTypes.ts";
-const pyUsrLocal = resolvePython3Path((p: string) => p === "/usr/local/bin/python3");
-const pyBin = resolvePython3Path((p: string) => p === "/bin/python3");
-const pyFallback = resolvePython3Path(() => false);
+const env = { VIRTUAL_ENV: "/home/u/venv" };
+const all = (p: string) => true;
+const pyVirtualEnv = resolvePython3Path("/repo", env, all);
+const venvOrSys = (p: string) => p === "/repo/.venv/bin/python3" || p === "/usr/bin/python3";
+const pyProjectVenv = resolvePython3Path("/repo", {}, venvOrSys);
+const absNotUsrBin = (p: string) => !p.startsWith("/usr/bin") && p.startsWith("/");
+const pyIgnoresRelative = resolvePython3Path("repo", { VIRTUAL_ENV: "venv" }, absNotUsrBin);
+const pyUsrLocal = resolvePython3Path("/repo", {}, (p: string) => p === "/usr/local/bin/python3");
+const pyFallback = resolvePython3Path(undefined, {}, () => false);
 const sqUsrLocal = resolveSqlite3Path((p: string) => p === "/usr/local/bin/sqlite3");
 const sqFallback = resolveSqlite3Path(() => false);
-console.log(JSON.stringify({ pyUsrLocal, pyBin, pyFallback, sqUsrLocal, sqFallback }));
+console.log(JSON.stringify({
+  pyVirtualEnv, pyProjectVenv, pyIgnoresRelative, pyUsrLocal, pyFallback, sqUsrLocal, sqFallback,
+}));
 """,
     )
+    assert result["pyVirtualEnv"] == "/home/u/venv/bin/python3"
+    assert result["pyProjectVenv"] == "/repo/.venv/bin/python3"
+    assert result["pyIgnoresRelative"] == "/usr/local/bin/python3"
     assert result["pyUsrLocal"] == "/usr/local/bin/python3"
-    assert result["pyBin"] == "/bin/python3"
     assert result["pyFallback"] == "/usr/bin/python3"
     assert result["sqUsrLocal"] == "/usr/local/bin/sqlite3"
     assert result["sqFallback"] == "/usr/bin/sqlite3"

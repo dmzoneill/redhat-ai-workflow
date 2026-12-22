@@ -210,7 +210,7 @@ export async function runInferenceTest(
     debugLog(`Running inference with scriptPath: ${scriptPath}`);
     debugLog(`Args: ${args.join(" ")}`);
 
-    const python = spawn(resolvePython3Path(), args, {
+    const python = spawn(resolvePython3Path(projectRoot), args, {
       cwd: projectRoot,
     });
     let output = "";
@@ -397,7 +397,7 @@ export async function runContextTest(
     debugLog(`Running context test with scriptPath: ${scriptPath}`);
     debugLog(`Args: ${args.join(" ")}`);
 
-    const python = spawn(resolvePython3Path(), args, {
+    const python = spawn(resolvePython3Path(projectRoot), args, {
       cwd: projectRoot,
     });
     let output = "";
@@ -565,7 +565,7 @@ export async function fetchContextStatus(ctx: InferenceContext): Promise<void> {
 
     debugLog(`Running status fetch with scriptPath: ${scriptPath}`);
 
-    const python = spawn(resolvePython3Path(), args, {
+    const python = spawn(resolvePython3Path(projectRoot), args, {
       cwd: projectRoot,
     });
     let output = "";
@@ -812,21 +812,25 @@ except Exception as e:
   print(json.dumps({"success": False, "error": str(e)}))
 `;
 
-    const python = spawn(resolvePython3Path(), ["-c", pythonScript], {
-      cwd: path.join(__dirname, "..", "..", ".."),
-      env: {
-        ...process.env,
-        PYTHONPATH: path.join(
-          __dirname,
-          "..",
-          "..",
-          "..",
-          "tool_modules",
-          "aa_code_search",
-          "src",
-        ),
+    const python = spawn(
+      resolvePython3Path(path.join(__dirname, "..", "..", "..")),
+      ["-c", pythonScript],
+      {
+        cwd: path.join(__dirname, "..", "..", ".."),
+        env: {
+          ...process.env,
+          PYTHONPATH: path.join(
+            __dirname,
+            "..",
+            "..",
+            "..",
+            "tool_modules",
+            "aa_code_search",
+            "src",
+          ),
+        },
       },
-    });
+    );
 
     let stdout = "";
     let stderr = "";

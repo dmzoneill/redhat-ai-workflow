@@ -4,6 +4,7 @@
  */
 
 import * as fs from "fs";
+import * as path from "path";
 import type {
   PersonaCC as Persona,
   WorkspaceExportedState,
@@ -23,12 +24,23 @@ const SQLITE3_CANDIDATES = [
 ] as const;
 
 /**
- * Resolve an absolute path to the python3 binary without searching PATH (S4036).
+ * Resolve an absolute python3 path, preferring the project's venv/uv interpreter
+ * ($VIRTUAL_ENV/bin/python3, then <projectRoot>/.venv/bin/python3) before trusted
+ * system locations. Only absolute paths are returned, so PATH is never searched (S4036).
  */
 export function resolvePython3Path(
+  projectRoot?: string,
+  env: NodeJS.ProcessEnv = process.env,
   existsFn: (filePath: string) => boolean = fs.existsSync,
 ): string {
-  for (const candidate of PYTHON3_CANDIDATES) {
+  const venvCandidates: string[] = [];
+  if (env.VIRTUAL_ENV && path.isAbsolute(env.VIRTUAL_ENV)) {
+    venvCandidates.push(path.join(env.VIRTUAL_ENV, "bin", "python3"));
+  }
+  if (projectRoot && path.isAbsolute(projectRoot)) {
+    venvCandidates.push(path.join(projectRoot, ".venv", "bin", "python3"));
+  }
+  for (const candidate of [...venvCandidates, ...PYTHON3_CANDIDATES]) {
     if (existsFn(candidate)) {
       return candidate;
     }
