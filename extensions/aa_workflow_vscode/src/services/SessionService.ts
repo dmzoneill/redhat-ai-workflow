@@ -7,7 +7,7 @@
 
 import * as vscode from "vscode";
 import { dbus } from "../dbusClient";
-import { StateStore } from "../state";
+import { StateStore } from "../state/index";
 import { MessageBus } from "./MessageBus";
 import { NotificationService } from "./NotificationService";
 import { createLogger } from "../logger";

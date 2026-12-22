@@ -46,7 +46,7 @@ def test_session_service(tmp_path: Path) -> None:
     rewritten = (
         source.replace('from "vscode";', 'from "./vscode.ts";')
         .replace('from "../dbusClient";', 'from "./dbusClient.ts";')
-        .replace('from "../state";', 'from "./state.ts";')
+        .replace('from "../state/index";', 'from "./state.ts";')
         .replace('from "./MessageBus";', 'from "./MessageBus.ts";')
         .replace('from "./NotificationService";', 'from "./NotificationService.ts";')
         .replace('from "../logger";', 'from "./logger.ts";')
