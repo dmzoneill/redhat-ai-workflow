@@ -1,9 +1,9 @@
 """Tests for tool_modules/aa_concur/src/tools_basic.py."""
 
-import asyncio
+import subprocess
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastmcp import FastMCP
@@ -27,13 +27,13 @@ EXPECTED_TOOL_PARAMS: dict[str, dict[str, Any]] = {
 }
 
 
-def _make_fake_process(returncode: int = 0, stdout: bytes = b"ok", stderr: bytes = b"") -> MagicMock:
-    """Create a mock asyncio.subprocess.Process."""
-    proc = MagicMock()
-    proc.returncode = returncode
-    proc.communicate = AsyncMock(return_value=(stdout, stderr))
-    proc.kill = MagicMock()
-    return proc
+def _make_completed(returncode: int = 0, stdout: str = "ok", stderr: str = "") -> MagicMock:
+    """Create a mock CompletedProcess result."""
+    res = MagicMock()
+    res.returncode = returncode
+    res.stdout = stdout
+    res.stderr = stderr
+    return res
 
 
 @pytest.mark.asyncio
@@ -51,14 +51,10 @@ async def test_register_tools_preserves_mcp_schemas() -> None:
 
 
 @pytest.mark.asyncio
-async def test_async_subprocess_tools_use_create_subprocess_exec(tmp_path: Path) -> None:
-    """Download, full automation, and cleanup tools use asyncio.create_subprocess_exec."""
+async def test_async_subprocess_tools_offload_via_to_thread(tmp_path: Path) -> None:
+    """Download, full automation, and cleanup tools offload subprocess.run via asyncio.to_thread."""
     script = tmp_path / "gomo_to_concur.py"
     script.write_text("# stub\n", encoding="utf-8")
-
-    proc_download = _make_fake_process(0, b"downloaded ok", b"")
-    proc_full = _make_fake_process(0, b"submitted ok", b"")
-    proc_cleanup = _make_fake_process(0, b"deleted 3 expense reports", b"")
 
     mcp = FastMCP("test-concur-run")
     with patch.object(tools_basic, "load_concur_config", return_value={}):
@@ -68,36 +64,41 @@ async def test_async_subprocess_tools_use_create_subprocess_exec(tmp_path: Path)
     clean_tool = await mcp.get_tool("concur_cleanup_unsubmitted")
     assert dl_tool is not None and full_tool is not None and clean_tool is not None
 
+    to_thread_calls: list[str] = []
+    real_to_thread = tools_basic.asyncio.to_thread
+
+    async def spy_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+        to_thread_calls.append(func.__name__)
+        return await real_to_thread(func, *args, **kwargs)
+
+    results = [
+        _make_completed(0, "downloaded ok"),
+        _make_completed(0, "submitted ok"),
+        _make_completed(0, "deleted 3 expense reports"),
+    ]
     with (
         patch.object(tools_basic, "GOMO_SCRIPT", script),
         patch.object(tools_basic, "DOWNLOADS_DIR", tmp_path),
         patch.object(tools_basic, "AA_CONCUR_DIR", tmp_path),
-        patch.object(
-            tools_basic.asyncio,
-            "create_subprocess_exec",
-            AsyncMock(side_effect=[proc_download, proc_full, proc_cleanup]),
-        ) as mock_exec,
+        patch.object(tools_basic.asyncio, "to_thread", side_effect=spy_to_thread),
+        patch.object(tools_basic.subprocess, "run", side_effect=results) as mock_run,
     ):
         dl_res = await dl_tool.run({"skip_concur": True, "headless": False})
         full_res = await full_tool.run({"headless": True})
         clean_res = await clean_tool.run({"headless": True})
 
-    assert mock_exec.await_count == 3
+    assert mock_run.call_count == 3
+    assert to_thread_calls == ["_run_pipenv_sync", "_run_pipenv_sync", "_run_pipenv_sync"]
     assert isinstance(dl_res.content[0], TextContent) and "downloaded successfully" in dl_res.content[0].text
     assert isinstance(full_res.content[0], TextContent) and "completed successfully" in full_res.content[0].text
     assert isinstance(clean_res.content[0], TextContent) and "**Deleted:** 3" in clean_res.content[0].text
 
 
 @pytest.mark.asyncio
-async def test_run_pipenv_script_kills_process_on_timeout(tmp_path: Path) -> None:
-    """Timing out kills and reaps the subprocess before raising asyncio.TimeoutError."""
+async def test_cleanup_handles_subprocess_timeout(tmp_path: Path) -> None:
+    """TimeoutExpired raised inside the worker thread is reported cleanly."""
     script = tmp_path / "gomo_to_concur.py"
     script.write_text("# stub\n", encoding="utf-8")
-
-    proc = MagicMock()
-    proc.returncode = -9
-    proc.kill = MagicMock()
-    proc.communicate = AsyncMock(side_effect=[asyncio.TimeoutError(), (b"", b"")])
 
     mcp = FastMCP("test-concur-timeout")
     with patch.object(tools_basic, "load_concur_config", return_value={}):
@@ -108,9 +109,8 @@ async def test_run_pipenv_script_kills_process_on_timeout(tmp_path: Path) -> Non
     with (
         patch.object(tools_basic, "GOMO_SCRIPT", script),
         patch.object(tools_basic, "AA_CONCUR_DIR", tmp_path),
-        patch.object(tools_basic.asyncio, "create_subprocess_exec", AsyncMock(return_value=proc)),
+        patch.object(tools_basic.subprocess, "run", side_effect=subprocess.TimeoutExpired(["pipenv"], 300)),
     ):
         res = await clean_tool.run({"headless": True})
 
-    proc.kill.assert_called_once()
     assert isinstance(res.content[0], TextContent) and "timed out" in res.content[0].text

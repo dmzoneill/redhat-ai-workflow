@@ -25,11 +25,13 @@ from server.utils import get_section_config
 from tool_modules.common import PROJECT_ROOT
 from tool_modules.common.errors import COMMON_ERRORS
 
-_pypdf: Any
+_pypdf: Any = None
 try:
-    import pypdf as _pypdf
+    import pypdf
+
+    _pypdf = pypdf
 except ImportError:
-    _pypdf = None
+    pass
 
 __project_root__ = PROJECT_ROOT
 
@@ -280,8 +282,8 @@ def _today_us_date(today: date | None = None) -> str:
 # ==================== Async Subprocess Helper ====================
 
 
-async def _run_pipenv_script(args: list[str], timeout: float) -> tuple[int, str, str]:
-    """Run gomo_to_concur.py via pipenv asynchronously without blocking the event loop."""
+def _run_pipenv_sync(args: list[str], timeout: float) -> tuple[int, str, str]:
+    """Run gomo_to_concur.py synchronously via pipenv (offloaded via asyncio.to_thread)."""
     env = os.environ.copy()
     env["PIPENV_IGNORE_VIRTUALENVS"] = "1"
     env.pop("VIRTUAL_ENV", None)
@@ -289,25 +291,21 @@ async def _run_pipenv_script(args: list[str], timeout: float) -> tuple[int, str,
     cmd = ["pipenv", "run", "python", str(GOMO_SCRIPT), *args]
     logger.info("Running: %s in %s", " ".join(cmd), AA_CONCUR_DIR)
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
+    result = subprocess.run(
+        cmd,
         cwd=str(AA_CONCUR_DIR),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
         env=env,
+        check=False,
     )
-    try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.communicate()
-        raise
+    return result.returncode, result.stdout, result.stderr
 
-    return (
-        proc.returncode if proc.returncode is not None else -1,
-        stdout_bytes.decode("utf-8", errors="replace"),
-        stderr_bytes.decode("utf-8", errors="replace"),
-    )
+
+async def _run_pipenv_script(args: list[str], timeout: float) -> tuple[int, str, str]:
+    """Run gomo_to_concur.py via pipenv without blocking the event loop."""
+    return await asyncio.to_thread(_run_pipenv_sync, args, timeout)
 
 
 # ==================== Tool Implementations ====================
@@ -544,7 +542,7 @@ async def _concur_download_gomo_bill(skip_concur: bool = True, headless: bool = 
             )
         ]
 
-    except asyncio.TimeoutError:
+    except subprocess.TimeoutExpired:
         return [
             TextContent(
                 type="text",
@@ -594,7 +592,7 @@ async def _concur_run_full_automation(headless: bool = True) -> list[TextContent
             )
         ]
 
-    except asyncio.TimeoutError:
+    except subprocess.TimeoutExpired:
         return [TextContent(type="text", text="❌ Automation timed out after 10 minutes")]
     except CONCUR_ERRORS as exc:
         return [TextContent(type="text", text=f"❌ Automation error: {exc}")]
@@ -637,7 +635,7 @@ async def _concur_cleanup_unsubmitted(headless: bool = True) -> list[TextContent
             )
         ]
 
-    except asyncio.TimeoutError:
+    except subprocess.TimeoutExpired:
         return [TextContent(type="text", text="❌ Cleanup timed out after 5 minutes")]
     except CONCUR_ERRORS as exc:
         return [TextContent(type="text", text=f"❌ Cleanup error: {exc}")]
