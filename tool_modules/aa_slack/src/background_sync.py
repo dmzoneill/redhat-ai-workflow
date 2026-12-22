@@ -39,6 +39,9 @@ from tool_modules.common.errors import COMMON_ERRORS
 
 from .persistence import CachedChannel, CachedUser
 
+# OS-entropy RNG for request jitter (not the predictable module-level PRNG).
+_rng = random.SystemRandom()
+
 if TYPE_CHECKING:
     from .persistence import SlackStateDB
     from .slack_client import SlackSession
@@ -308,7 +311,7 @@ class BackgroundSync:
 
     async def _rate_limit_delay(self):
         """Wait for rate limit delay with random jitter."""
-        delay = random.uniform(
+        delay = _rng.uniform(
             self.config.min_delay_seconds,
             self.config.max_delay_seconds,
         )
