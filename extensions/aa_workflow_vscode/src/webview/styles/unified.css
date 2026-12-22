@@ -6430,7 +6430,6 @@ textarea:focus,
   border-bottom: 2px solid transparent;
   margin-bottom: -2px;
   cursor: pointer;
-  white-space: nowrap;
   transition:
     color 0.15s,
     border-color 0.15s;
