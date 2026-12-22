@@ -35,15 +35,15 @@ class Slide:
     slide_type: str = "content"  # title, content, code, diagram
 
 
+@dataclass
 class _MarkdownSlideParser:
     """Stateful parser turning a markdown outline into Slide objects."""
 
-    def __init__(self) -> None:
-        self.slides: list[Slide] = []
-        self.current_slide: Slide | None = None
-        self.in_code_block = False
-        self.code_content: list[str] = []
-        self.in_speaker_notes = False
+    slides: list[Slide] = field(default_factory=list)
+    current_slide: Slide | None = None
+    in_code_block: bool = False
+    code_content: list[str] = field(default_factory=list)
+    in_speaker_notes: bool = False
 
     def _start_slide(self, title: str, slide_type: str = "content") -> None:
         if self.current_slide is not None:
