@@ -5,8 +5,23 @@ This script is more surgical than a blanket sed replacement.
 It only converts specific tools that benefit from auto-heal.
 """
 
+import argparse
 import re
 from pathlib import Path
+from typing import TypedDict
+
+SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
+
+
+class SkillChanges(TypedDict):
+    """Summary of error-handling updates for a single skill file."""
+
+    file: str
+    converted: int
+    kept: int
+    tools_converted: list[str]
+    tools_kept: list[str]
+
 
 # Tools that should use auto_heal (infrastructure/API tools that may need auth)
 AUTO_HEAL_TOOLS = {
@@ -109,106 +124,97 @@ def get_hint(tool_name: str) -> str:
     return "API call - may need auth"
 
 
-def update_skill_file(filepath: Path, dry_run: bool = True) -> dict:
+def _resolve_skill_path(filepath: Path, allowed_dir: Path = SKILLS_DIR) -> Path:
+    """Resolve filepath and verify it stays inside allowed_dir."""
+    allowed_root = allowed_dir.resolve()
+    candidate = filepath if filepath.is_absolute() else (allowed_root / filepath)
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(allowed_root):
+        raise ValueError(f"Skill path {filepath} must reside within {allowed_root}")
+    return resolved
+
+
+def _find_on_error_line(lines: list[str], start_idx: int) -> int | None:
+    """Find the index of an `on_error: continue` line within the current step."""
+    limit = min(len(lines), start_idx + 10)
+    for idx in range(start_idx + 1, limit):
+        next_line = lines[idx]
+        if re.match(r"\s*-\s*name:", next_line):
+            return None
+        if re.match(r"\s*on_error:\s*continue\s*$", next_line):
+            return idx
+    return None
+
+
+def update_skill_file(
+    filepath: Path,
+    dry_run: bool = True,
+    allowed_dir: Path = SKILLS_DIR,
+) -> SkillChanges:
     """Update a skill file to use auto_heal for appropriate tools.
 
     Returns:
-        dict with counts of changes made
+        SkillChanges dict with counts of changes made
     """
-    content = filepath.read_text()
-    lines = content.split("\n")
+    safe_path = _resolve_skill_path(filepath, allowed_dir=allowed_dir)
+    lines = safe_path.read_text(encoding="utf-8").split("\n")
 
-    changes = {
-        "file": filepath.name,
+    changes: SkillChanges = {
+        "file": safe_path.name,
         "converted": 0,
         "kept": 0,
         "tools_converted": [],
         "tools_kept": [],
     }
 
-    new_lines = []
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-
-        # Look for tool: lines
+    new_lines: list[str] = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
         tool_match = re.match(r"(\s*)tool:\s*(\w+)", line)
         if tool_match:
             tool_name = tool_match.group(2)
-
-            # Look ahead for on_error: continue
-            j = i + 1
-            found_on_error = False
-            on_error_line_idx = -1
-
-            while j < len(lines) and j < i + 10:  # Look within next 10 lines
-                next_line = lines[j]
-
-                # Stop if we hit another step (- name:)
-                if re.match(r"\s*-\s*name:", next_line):
-                    break
-
-                # Check for on_error: continue
-                if re.match(r"\s*on_error:\s*continue\s*$", next_line):
-                    found_on_error = True
-                    on_error_line_idx = j
-                    break
-
-                j += 1
-
-            if found_on_error and tool_name in AUTO_HEAL_TOOLS:
-                # Convert this one
+            on_error_idx = _find_on_error_line(lines, idx)
+            if on_error_idx is not None and tool_name in AUTO_HEAL_TOOLS:
                 hint = get_hint(tool_name)
-                new_lines.append(line)
-
-                # Copy lines until on_error
-                for k in range(i + 1, on_error_line_idx):
-                    new_lines.append(lines[k])
-
-                # Replace on_error line
-                on_error_indent = re.match(r"(\s*)", lines[on_error_line_idx]).group(1)
+                new_lines.extend(lines[idx:on_error_idx])
+                indent_match = re.match(r"(\s*)", lines[on_error_idx])
+                on_error_indent = indent_match.group(1) if indent_match else ""
                 new_lines.append(f"{on_error_indent}on_error: auto_heal  # {hint}")
-
                 changes["converted"] += 1
                 changes["tools_converted"].append(tool_name)
-
-                i = on_error_line_idx + 1
+                idx = on_error_idx + 1
                 continue
-            elif found_on_error:
+            if on_error_idx is not None:
                 changes["kept"] += 1
                 changes["tools_kept"].append(tool_name)
 
         new_lines.append(line)
-        i += 1
+        idx += 1
 
     if not dry_run and changes["converted"] > 0:
-        filepath.write_text("\n".join(new_lines))
+        safe_path.write_text("\n".join(new_lines), encoding="utf-8")
 
     return changes
 
 
-def main():
-    import argparse
-
+def main() -> None:
+    """CLI entry point for updating skill error handling."""
     parser = argparse.ArgumentParser(description="Update skill error handling")
     parser.add_argument("--apply", action="store_true", help="Actually apply changes")
     parser.add_argument("--file", type=str, help="Process single file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Show details")
     args = parser.parse_args()
 
-    skills_dir = Path(__file__).parent.parent / "skills"
-
     if args.file:
-        files = [Path(args.file)]
+        files = [_resolve_skill_path(Path(args.file), allowed_dir=SKILLS_DIR)]
     else:
-        files = sorted(skills_dir.glob("*.yaml"))
+        files = sorted(SKILLS_DIR.glob("*.yaml"))
 
     total_converted = 0
     total_kept = 0
 
-    print(
-        f"{'DRY RUN - ' if not args.apply else ''}Processing {len(files)} skill files...\n"
-    )
+    print(f"{'DRY RUN - ' if not args.apply else ''}Processing {len(files)} skill files...\n")
 
     for filepath in files:
         if filepath.name.startswith("_"):
