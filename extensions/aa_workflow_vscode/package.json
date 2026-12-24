@@ -309,13 +309,14 @@
   },
   "overrides": {
     "form-data": "2.5.6",
-    "tar": "7.5.22",
+    "tar": "8.0.2",
     "qs": "^6.16.0",
     "uuid": "^11.1.1",
     "tough-cookie": "^4.1.3",
     "xml2js": "^0.5.0",
     "glob": {
       "minimatch": "^3.1.4"
-    }
+    },
+    "usocket": "1.1.0"
   }
 }
