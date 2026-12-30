@@ -27,6 +27,7 @@ from tool_modules.aa_workflow.src.notification_emitter import (
 )
 from tool_modules.common import PROJECT_ROOT
 
+from .notification_engine import JobNotification
 from .scheduler_config import SKILLS_DIR, RetryConfig, expand_vpn_script
 from .scheduler_failures import classify_failure
 from .skill_engine import SkillExecutor
@@ -656,12 +657,14 @@ class JobRunner:
             return
         try:
             await self.notification_callback(
-                job_name=job_name,
-                skill=skill,
-                success=outcome["success"],
-                output=outcome["output"],
-                error=outcome["error"],
-                channels=notify_channels,
+                JobNotification(
+                    job_name=job_name,
+                    skill=skill,
+                    success=outcome["success"],
+                    output=outcome["output"],
+                    error=outcome["error"],
+                    channels=notify_channels,
+                )
             )
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             logger.error("Failed to send notifications for %s: %s", job_name, exc)

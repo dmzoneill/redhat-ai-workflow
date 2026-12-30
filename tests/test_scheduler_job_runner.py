@@ -9,6 +9,7 @@ from fastmcp.exceptions import ToolError
 
 from tool_modules.aa_workflow.src import scheduler_job_runner as runner_module
 from tool_modules.aa_workflow.src import skill_engine
+from tool_modules.aa_workflow.src.notification_engine import JobNotification
 from tool_modules.aa_workflow.src.scheduler import CronScheduler
 from tool_modules.aa_workflow.src.scheduler_config import RetryConfig
 from tool_modules.aa_workflow.src.scheduler_failures import (
@@ -173,7 +174,9 @@ async def test_send_notifications_passes_the_outcome_fields_to_the_callback(sche
     scheduler.notification_callback = callback
     await _private(scheduler, "_send_notifications")("job", "skill", _outcome(False, None, "boom"), ["slack", "email"])
     callback.assert_awaited_once_with(
-        job_name="job", skill="skill", success=False, output=None, error="boom", channels=["slack", "email"]
+        JobNotification(
+            job_name="job", skill="skill", success=False, output=None, error="boom", channels=["slack", "email"]
+        )
     )
 
 
